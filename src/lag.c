@@ -12,7 +12,8 @@
 // don't need a chance
 static Ihandle *inboundCheckbox, *outboundCheckbox, *timeInput;
 
-static volatile short lagEnabled = 0,
+// 非静态：控制通道（control.c）与 UI 双路写入
+volatile short lagEnabled = 0,
     lagInbound = 1,
     lagOutbound = 1,
     lagTime = LAG_DEFAULT; // default for 50ms

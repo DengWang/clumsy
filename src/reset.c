@@ -8,10 +8,12 @@ static const unsigned int TCP_MIN_SIZE = sizeof(WINDIVERT_IPHDR) + sizeof(WINDIV
 
 static Ihandle *inboundCheckbox, *outboundCheckbox, *chanceInput, *rstButton;
 
-static volatile short resetEnabled = 0,
+// 非静态：控制通道（control.c）与 UI 双路写入
+volatile short resetEnabled = 0,
     resetInbound = 1, resetOutbound = 1,
-    chance = 0, // [0-10000]
-    setNextCount = 0;
+    resetChance = 0; // [0-10000]
+volatile LONG resetTotal = 0; // 累计注入 RST 的包数，供 status.txt 对账
+static volatile short setNextCount = 0;
 
 
 static int resetSetRSTNextButtonCb(Ihandle *ih) {
@@ -39,7 +41,7 @@ static Ihandle* resetSetupUI() {
     IupSetAttribute(chanceInput, "VISIBLECOLUMNS", "4");
     IupSetAttribute(chanceInput, "VALUE", "0");
     IupSetCallback(chanceInput, "VALUECHANGED_CB", uiSyncChance);
-    IupSetAttribute(chanceInput, SYNCED_VALUE, (char*)&chance);
+    IupSetAttribute(chanceInput, SYNCED_VALUE, (char*)&resetChance);
     IupSetCallback(inboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(inboundCheckbox, SYNCED_VALUE, (char*)&resetInbound);
     IupSetCallback(outboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
@@ -78,7 +80,7 @@ static short resetProcess(PacketNode *head, PacketNode *tail) {
     while (pac != tail) {
         if (checkDirection(pac->addr.Outbound, resetInbound, resetOutbound)
             && pac->packetLen > TCP_MIN_SIZE
-            && (setNextCount || calcChance(chance)))
+            && (setNextCount || calcChance(resetChance)))
         {
             PWINDIVERT_TCPHDR pTcpHdr;
             WinDivertHelperParsePacket(
@@ -97,10 +99,10 @@ static short resetProcess(PacketNode *head, PacketNode *tail) {
                 NULL);
 
             if (pTcpHdr != NULL) {
-                LOG("injecting reset w/ chance %.1f%%", chance/100.0);
+                LOG("injecting reset w/ chance %.1f%%", resetChance/100.0);
                 pTcpHdr->Rst = 1;
                 WinDivertHelperCalcChecksums(pac->packet, pac->packetLen, NULL, 0);
-
+                InterlockedIncrement(&resetTotal);
                 reset = TRUE;
                 if (setNextCount > 0) {
                     InterlockedDecrement16(&setNextCount);

@@ -45,10 +45,12 @@ int32_t crate_stats_calculate(CRateStats *rate, uint32_t now_ts);
 //---------------------------------------------------------------------
 static Ihandle *inboundCheckbox, *outboundCheckbox, *bandwidthInput;
 
-static volatile short bandwidthEnabled = 0,
+// 非静态：控制通道（control.c）与 UI 双路写入
+volatile short bandwidthEnabled = 0,
     bandwidthInbound = 1, bandwidthOutbound = 1;
 
-static volatile LONG bandwidthLimit = BANDWIDTH_DEFAULT; 
+volatile LONG bandwidthLimit = BANDWIDTH_DEFAULT;
+volatile LONG bandwidthDropTotal = 0; // 累计因限带宽丢弃的包数，供 status.txt 对账
 static CRateStats *rateStats = NULL;
 
 
@@ -131,6 +133,7 @@ static short bandwidthProcess(PacketNode *head, PacketNode* tail) {
 		}
 		if (discard) {
             freeNode(popNode(pac));
+            InterlockedIncrement(&bandwidthDropTotal);
             ++dropped;
         } else {
             head = head->next;

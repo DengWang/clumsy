@@ -25,12 +25,16 @@ END
 /****************************************************/
 /* The following lines will enable Windows XP/Vista Visual Styles */
 
+#ifndef CLUMSY_NO_MANIFEST
+/* 跳过内嵌 manifest：MinGW-w64 链接器自带默认 manifest，二者同为非默认时会合并失败；
+   测试工具无视觉样式需求，构建时定义 CLUMSY_NO_MANIFEST 关掉 */
 #ifdef X64
 /* 64 bit */
 1 24 "clumsy64.manifest"
 #else
 /* 32 bit */
 1 24 "clumsy.manifest"
+#endif
 #endif
 
 /****************************************************/

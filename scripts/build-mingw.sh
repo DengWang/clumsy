@@ -1,0 +1,36 @@
+#!/bin/bash
+# MinGW-w64 构建（本 fork 的首选构建方式，替代上游 zig 构建）。
+# 工具链：winlibs zip 解压版（gcc/windres/make 全套），默认路径 E:\Download\mingw64，
+# 可用 GCC/WINDRES 环境变量覆盖。产物在 build/x64_${CONF}_${SIGN}/，
+# 与 exe 同目录的 WinDivert.dll/WinDivert64.sys/config.txt 为运行时必需件。
+# 用法：bash scripts/build-mingw.sh          # Release + WinDivert A 签名
+#       SIGN=B CONF=Debug bash scripts/build-mingw.sh
+set -e
+GCC=${GCC:-/e/Download/mingw64/bin/gcc.exe}
+WINDRES=${WINDRES:-/e/Download/mingw64/bin/windres.exe}
+SIGN=${SIGN:-A}     # WinDivert 驱动签名变体 A/B/C，Win10 正常模式用 A
+CONF=${CONF:-Release}
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO"
+OUT="build/x64_${CONF}_${SIGN}"
+
+# 常量说明：
+# -std=gnu99   老代码基，避免 gcc 16 默认 C23 的不兼容
+# -mconsole    Console 子系统；也绕开 -mwindows 入口对库内 WinMain 垫片的依赖（见 src/mingw_shim.c）
+# CLUMSY_NO_MANIFEST  关闭 rc 内嵌 manifest，避免与 MinGW 默认 manifest 合并失败（见 etc/clumsy.rc）
+mkdir -p "$OUT" build/tmp
+"$WINDRES" -DNDEBUG -DX64 -DCLUMSY_NO_MANIFEST etc/clumsy.rc -O coff -o build/tmp/clumsy_res.o
+"$GCC" -std=gnu99 -O2 -mconsole -o "$OUT/clumsy.exe" \
+    src/bandwidth.c src/control.c src/divert.c src/drop.c src/duplicate.c src/elevate.c \
+    src/lag.c src/main.c src/mingw_shim.c src/ood.c src/packet.c src/reset.c \
+    src/tamper.c src/throttle.c src/utils.c build/tmp/clumsy_res.o \
+    -I"external/WinDivert-2.2.0-$SIGN/include" \
+    -Iexternal/iup-3.30_Win64_mingw6_lib/include \
+    external/iup-3.30_Win64_mingw6_lib/libiup.a \
+    -L"external/WinDivert-2.2.0-$SIGN/x64" -lWinDivert \
+    -lcomctl32 -lwinmm -lws2_32 -lgdi32 -lcomdlg32 -luuid -lole32
+cp "external/WinDivert-2.2.0-$SIGN/x64/WinDivert.dll" \
+   "external/WinDivert-2.2.0-$SIGN/x64/WinDivert64.sys" \
+   etc/config.txt "$OUT/"
+echo "built: $OUT/clumsy.exe"

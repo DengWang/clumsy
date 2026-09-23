@@ -9,10 +9,12 @@
 
 static Ihandle *inboundCheckbox, *outboundCheckbox, *chanceInput, *countInput;
 
-static volatile short dupEnabled = 0,
+// 非静态：控制通道（control.c）与 UI 双路写入
+volatile short dupEnabled = 0,
     dupInbound = 1, dupOutbound = 1,
-    chance = 1000, // [0-10000]
-    count = COPIES_COUNT; // how many copies to duplicate
+    dupChance = 1000, // [0-10000]
+    dupCount = COPIES_COUNT; // how many copies to duplicate
+volatile LONG dupTotal = 0; // 累计复制出的额外包数，供 status.txt 对账
 
 static Ihandle* dupSetupUI() {
     Ihandle *dupControlsBox = IupHbox(
@@ -28,7 +30,7 @@ static Ihandle* dupSetupUI() {
     IupSetAttribute(chanceInput, "VISIBLECOLUMNS", "4");
     IupSetAttribute(chanceInput, "VALUE", "10.0");
     IupSetCallback(chanceInput, "VALUECHANGED_CB", uiSyncChance);
-    IupSetAttribute(chanceInput, SYNCED_VALUE, (char*)&chance);
+    IupSetAttribute(chanceInput, SYNCED_VALUE, (char*)&dupChance);
     IupSetCallback(inboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(inboundCheckbox, SYNCED_VALUE, (char*)&dupInbound);
     IupSetCallback(outboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
@@ -37,7 +39,7 @@ static Ihandle* dupSetupUI() {
     IupSetAttribute(countInput, "VISIBLECOLUMNS", "3");
     IupSetAttribute(countInput, "VALUE", STR(COPIES_COUNT));
     IupSetCallback(countInput, "VALUECHANGED_CB", (Icallback)uiSyncInteger);
-    IupSetAttribute(countInput, SYNCED_VALUE, (char*)&count);
+    IupSetAttribute(countInput, SYNCED_VALUE, (char*)&dupCount);
     IupSetAttribute(countInput, INTEGER_MAX, COPIES_MAX);
     IupSetAttribute(countInput, INTEGER_MIN, COPIES_MIN);
 
@@ -70,12 +72,13 @@ static short dupProcess(PacketNode *head, PacketNode *tail) {
     PacketNode *pac = head->next;
     while (pac != tail) {
         if (checkDirection(pac->addr.Outbound, dupInbound, dupOutbound)
-            && calcChance(chance)) {
-            short copies = count - 1;
-            LOG("duplicating w/ chance %.1f%%, cloned additionally %d packets", chance/100.0, copies);
+            && calcChance(dupChance)) {
+            short copies = dupCount - 1;
+            LOG("duplicating w/ chance %.1f%%, cloned additionally %d packets", dupChance/100.0, copies);
             while (copies--) {
                 PacketNode *copy = createNode(pac->packet, pac->packetLen, &(pac->addr));
                 insertBefore(copy, pac); // must insertBefore or next packet is still pac
+                InterlockedIncrement(&dupTotal);
             }
             duped = TRUE;
         }

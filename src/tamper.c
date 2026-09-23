@@ -6,11 +6,13 @@
 
 static Ihandle *inboundCheckbox, *outboundCheckbox, *chanceInput, *checksumCheckbox;
 
-static volatile short tamperEnabled = 0,
+// 非静态：控制通道（control.c）与 UI 双路写入
+volatile short tamperEnabled = 0,
     tamperInbound = 1,
     tamperOutbound = 1,
-    chance = 1000, // [0 - 10000]
-    doChecksum = 1; // recompute checksum after after tampering
+    tamperChance = 1000, // [0 - 10000]
+    tamperDoChecksum = 1; // recompute checksum after after tampering
+volatile LONG tamperTotal = 0; // 累计篡改包数，供 status.txt 对账
 
 static Ihandle* tamperSetupUI() {
     Ihandle *dupControlsBox = IupHbox(
@@ -25,14 +27,14 @@ static Ihandle* tamperSetupUI() {
     IupSetAttribute(chanceInput, "VISIBLECOLUMNS", "4");
     IupSetAttribute(chanceInput, "VALUE", "10.0");
     IupSetCallback(chanceInput, "VALUECHANGED_CB", uiSyncChance);
-    IupSetAttribute(chanceInput, SYNCED_VALUE, (char*)&chance);
+    IupSetAttribute(chanceInput, SYNCED_VALUE, (char*)&tamperChance);
     IupSetCallback(inboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(inboundCheckbox, SYNCED_VALUE, (char*)&tamperInbound);
     IupSetCallback(outboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(outboundCheckbox, SYNCED_VALUE, (char*)&tamperOutbound);
     // sync doChecksum
     IupSetCallback(checksumCheckbox, "ACTION", (Icallback)uiSyncToggle);
-    IupSetAttribute(checksumCheckbox, SYNCED_VALUE, (char*)&doChecksum);
+    IupSetAttribute(checksumCheckbox, SYNCED_VALUE, (char*)&tamperDoChecksum);
 
     // enable by default to avoid confusing
     IupSetAttribute(inboundCheckbox, "VALUE", "ON");
@@ -88,7 +90,7 @@ static short tamperProcess(PacketNode *head, PacketNode *tail) {
     PacketNode *pac = head->next;
     while (pac != tail) {
         if (checkDirection(pac->addr.Outbound, tamperInbound, tamperOutbound)
-            && calcChance(chance)) {
+            && calcChance(tamperChance)) {
             char *data = NULL;
             UINT dataLen = 0;
             if (WinDivertHelperParsePacket(pac->packet, pac->packetLen, NULL, NULL, NULL, NULL,
@@ -99,18 +101,19 @@ static short tamperProcess(PacketNode *head, PacketNode *tail) {
                 if (dataLen <= 4) {
                     // for short packet just tamper it all
                     tamper_buf(data, dataLen);
-                    LOG("tampered w/ chance %.1f, dochecksum: %d, short packet changed all", chance/100.0, doChecksum);
+                    LOG("tampered w/ chance %.1f, dochecksum: %d, short packet changed all", tamperChance/100.0, tamperDoChecksum);
                 } else {
                     // for longer ones process 1/4 of the lens start somewhere in the middle
                     UINT len = dataLen;
                     UINT len_d4 = len / 4;
                     tamper_buf(data + len/2 - len_d4/2 + 1, len_d4);
-                    LOG("tampered w/ chance %.1f, dochecksum: %d, changing %d bytes out of %u", chance/100.0, doChecksum, len_d4, len);
+                    LOG("tampered w/ chance %.1f, dochecksum: %d, changing %d bytes out of %u", tamperChance/100.0, tamperDoChecksum, len_d4, len);
                 }
                 // FIXME checksum seems to have some problem
-                if (doChecksum) {
+                if (tamperDoChecksum) {
                     WinDivertHelperCalcChecksums(pac->packet, pac->packetLen, NULL, 0);
                 }
+                InterlockedIncrement(&tamperTotal);
                 tampered = TRUE;
             }
 

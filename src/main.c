@@ -29,6 +29,10 @@ Ihandle *filterSelectList;
 static Ihandle *stateIcon;
 static Ihandle *timer;
 static Ihandle *timeout = NULL;
+// 常驻定时器：消费控制通道（control.c）的启停请求；图标定时器只在过滤中运行，不够用
+static Ihandle *controlTimer;
+// 主线程维护的当前过滤状态，供控制请求的比对与 status 回写
+static short filteringActive = 0;
 
 void showStatus(const char *line);
 static int uiOnDialogShow(Ihandle *ih, int state);
@@ -36,6 +40,7 @@ static int uiStopCb(Ihandle *ih);
 static int uiStartCb(Ihandle *ih);
 static int uiTimerCb(Ihandle *ih);
 static int uiTimeoutCb(Ihandle *ih);
+static int uiControlTimerCb(Ihandle *ih);
 static int uiListSelectCb(Ihandle *ih, char *text, int item, int state);
 static int uiFilterTextCb(Ihandle *ih);
 static void uiSetupModule(Module *module, Ihandle *parent);
@@ -258,6 +263,12 @@ void init(int argc, char* argv[]) {
         IupSetCallback(timeout, "ACTION_CB", uiTimeoutCb);
         IupSetAttribute(timeout, "RUN", "YES");
     }
+
+    // setup control channel timer: runs always, consuming start/stop requests
+    controlTimer = IupTimer();
+    IupSetAttribute(controlTimer, "TIME", "250");
+    IupSetCallback(controlTimer, "ACTION_CB", uiControlTimerCb);
+    IupSetAttribute(controlTimer, "RUN", "YES");
 }
 
 void startup() {
@@ -271,8 +282,15 @@ void startup() {
 }
 
 void cleanup() {
+    controlStop(); // 先停控制线程，避免退出过程中继续受理请求
+
+    // 超时/关窗等未经 Stop 按钮的退出路径也要停滤：放行缓冲包再退出
+    if (filteringActive) {
+        divertStop();
+    }
 
     IupDestroy(timer);
+    IupDestroy(controlTimer);
     if (timeout) {
         IupDestroy(timeout);
     }
@@ -371,6 +389,13 @@ static int uiStartCb(Ihandle *ih) {
     IupSetAttribute(filterButton, "TITLE", "Stop");
     IupSetCallback(filterButton, "ACTION", uiStopCb);
     IupSetAttribute(timer, "RUN", "YES");
+    filteringActive = 1;
+    controlRunning = 1;
+    {
+        const char *cur = IupGetAttribute(filterText, "VALUE");
+        strncpy(controlRunningFilter, cur ? cur : "", FILTER_BUFSIZE - 1);
+        controlRunningFilter[FILTER_BUFSIZE - 1] = '\0';
+    }
 
     return IUP_DEFAULT;
 }
@@ -397,6 +422,9 @@ static int uiStopCb(Ihandle *ih) {
     }
     sendState = SEND_STATUS_NONE;
     IupSetAttribute(stateIcon, "IMAGE", "none_icon");
+    filteringActive = 0;
+    controlRunning = 0;
+    controlRunningFilter[0] = '\0';
 
     showStatus("Stopped. To begin again, edit criteria and click Start.");
     return IUP_DEFAULT;
@@ -453,6 +481,40 @@ static int uiTimeoutCb(Ihandle *ih) {
     return IUP_CLOSE;
  }
 
+// 消费控制通道的启停/换过滤请求；divert 与 IUP 仅在主线程触碰，
+// 故请求由控制线程置位、在此执行
+static int uiControlTimerCb(Ihandle *ih) {
+    UNREFERENCED_PARAMETER(ih);
+    if (controlExitRequest) {
+        if (filteringActive) {
+            uiStopCb(filterButton); // 退出前干净停滤，缓冲包全部放行
+        }
+        return IUP_CLOSE;
+    }
+    if (controlPending) {
+        InterlockedExchange16(&controlPending, 0);
+        if (controlFilteringOn) {
+            const char *cur = IupGetAttribute(filterText, "VALUE");
+            if (!filteringActive) {
+                // control.txt 未给 filter 时沿用当前输入框内容启动
+                if (controlFilterBuf[0] != '\0') {
+                    IupStoreAttribute(filterText, "VALUE", controlFilterBuf);
+                }
+                uiStartCb(filterButton);
+            } else if (controlFilterBuf[0] != '\0'
+                && (cur == NULL || strcmp(cur, controlFilterBuf) != 0)) {
+                // 换过滤：先干净停止（缓冲包全部放行）再以新过滤启动
+                uiStopCb(filterButton);
+                IupStoreAttribute(filterText, "VALUE", controlFilterBuf);
+                uiStartCb(filterButton);
+            }
+        } else if (filteringActive) {
+            uiStopCb(filterButton);
+        }
+    }
+    return IUP_DEFAULT;
+}
+
 static int uiListSelectCb(Ihandle *ih, char *text, int item, int state) {
     UNREFERENCED_PARAMETER(text);
     UNREFERENCED_PARAMETER(ih);
@@ -505,6 +567,7 @@ int main(int argc, char* argv[]) {
     LOG("Is Run As Admin: %d", IsRunAsAdmin());
     LOG("Is Elevated: %d", IsElevated());
     init(argc, argv);
+    controlStart(); // 控制通道与 GUI 并行，启动时即可响应 control.txt
     startup();
     cleanup();
     return 0;

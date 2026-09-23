@@ -10,13 +10,14 @@
 
 static Ihandle *inboundCheckbox, *outboundCheckbox, *chanceInput, *frameInput, *dropThrottledCheckbox;
 
-static volatile short throttleEnabled = 0,
+// 非静态：控制通道（control.c）与 UI 双路写入
+volatile short throttleEnabled = 0,
     throttleInbound = 1, throttleOutbound = 1,
-    chance = 1000, // [0-10000]
-    // time frame in ms, when a throttle start the packets within the time 
+    throttleChance = 1000, // [0-10000]
+    // time frame in ms, when a throttle start the packets within the time
     // will be queued and sent altogether when time is over
     throttleFrame = TIME_DEFAULT,
-    dropThrottled = 0; 
+    throttleDropThrottled = 0;
 
 static PacketNode throttleHeadNode = {0}, throttleTailNode = {0};
 static PacketNode *bufHead = &throttleHeadNode, *bufTail = &throttleTailNode;
@@ -44,13 +45,13 @@ static Ihandle *throttleSetupUI() {
     IupSetAttribute(chanceInput, "VISIBLECOLUMNS", "4");
     IupSetAttribute(chanceInput, "VALUE", "10.0");
     IupSetCallback(chanceInput, "VALUECHANGED_CB", uiSyncChance);
-    IupSetAttribute(chanceInput, SYNCED_VALUE, (char*)&chance);
+    IupSetAttribute(chanceInput, SYNCED_VALUE, (char*)&throttleChance);
     IupSetCallback(inboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(inboundCheckbox, SYNCED_VALUE, (char*)&throttleInbound);
     IupSetCallback(outboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(outboundCheckbox, SYNCED_VALUE, (char*)&throttleOutbound);
     IupSetCallback(dropThrottledCheckbox, "ACTION", (Icallback)uiSyncToggle);
-    IupSetAttribute(dropThrottledCheckbox, SYNCED_VALUE, (char*)&dropThrottled);
+    IupSetAttribute(dropThrottledCheckbox, SYNCED_VALUE, (char*)&throttleDropThrottled);
 
     // sync throttle packet number
     IupSetAttribute(frameInput, "VISIBLECOLUMNS", "3");
@@ -117,8 +118,8 @@ static short throttleProcess(PacketNode *head, PacketNode *tail) {
     short throttled = FALSE;
     UNREFERENCED_PARAMETER(head);
     if (!throttleStartTick) {
-        if (!isListEmpty() && calcChance(chance)) {
-            LOG("Start new throttling w/ chance %.1f, time frame: %d", chance/10.0, throttleFrame);
+        if (!isListEmpty() && calcChance(throttleChance)) {
+            LOG("Start new throttling w/ chance %.1f, time frame: %d", throttleChance/10.0, throttleFrame);
             throttleStartTick = timeGetTime();
             throttled = TRUE;
             goto THROTTLE_START; // need this goto since maybe we'll start and stop at this single call
@@ -142,12 +143,12 @@ THROTTLE_START:
 
             // send all when throttled enough, including in current step
             if (bufSize >= KEEP_AT_MOST || (currentTick - throttleStartTick > (unsigned int)throttleFrame)) {
-                // drop throttled if dropThrottled is toggled
-                if (dropThrottled) {
-                    dropBufPackets();
-                } else {
-                    clearBufPackets(tail);
-                }
+            // drop throttled if dropThrottled is toggled
+            if (throttleDropThrottled) {
+                dropBufPackets();
+            } else {
+                clearBufPackets(tail);
+            }
             }
         }
     }

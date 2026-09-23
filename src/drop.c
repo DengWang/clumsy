@@ -7,9 +7,11 @@
 
 static Ihandle *inboundCheckbox, *outboundCheckbox, *chanceInput;
 
-static volatile short dropEnabled = 0,
+// 非静态：控制通道（control.c）与 UI 双路写入
+volatile short dropEnabled = 0,
     dropInbound = 1, dropOutbound = 1,
-    chance = 1000; // [0-10000]
+    dropChance = 1000; // [0-10000]
+volatile LONG dropTotal = 0; // 累计丢包数，供 status.txt 对账
 
 
 static Ihandle* dropSetupUI() {
@@ -24,7 +26,7 @@ static Ihandle* dropSetupUI() {
     IupSetAttribute(chanceInput, "VISIBLECOLUMNS", "4");
     IupSetAttribute(chanceInput, "VALUE", "10.0");
     IupSetCallback(chanceInput, "VALUECHANGED_CB", uiSyncChance);
-    IupSetAttribute(chanceInput, SYNCED_VALUE, (char*)&chance);
+    IupSetAttribute(chanceInput, SYNCED_VALUE, (char*)&dropChance);
     IupSetCallback(inboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(inboundCheckbox, SYNCED_VALUE, (char*)&dropInbound);
     IupSetCallback(outboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
@@ -59,10 +61,11 @@ static short dropProcess(PacketNode *head, PacketNode* tail) {
         PacketNode *pac = head->next;
         // chance in range of [0, 10000]
         if (checkDirection(pac->addr.Outbound, dropInbound, dropOutbound)
-            && calcChance(chance)) {
+            && calcChance(dropChance)) {
             LOG("dropped with chance %.1f%%, direction %s",
-                chance/100.0, pac->addr.Outbound ? "OUTBOUND" : "INBOUND");
+                dropChance/100.0, pac->addr.Outbound ? "OUTBOUND" : "INBOUND");
             freeNode(popNode(pac));
+            InterlockedIncrement(&dropTotal);
             ++dropped;
         } else {
             head = head->next;

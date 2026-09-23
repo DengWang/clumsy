@@ -148,11 +148,39 @@ extern Module resetModule;
 extern Module bandwidthModule;
 extern Module* modules[MODULE_CNT]; // all modules in a list
 
-// status for sending packets, 
+// status for sending packets,
 #define SEND_STATUS_NONE 0
 #define SEND_STATUS_SEND 1
 #define SEND_STATUS_FAIL -1
 extern volatile short sendState;
+
+// ---- 运行时控制通道（control.c）暴露的模块参数 ----
+// 模块参数变量由 UI 与控制线程两路写入，均为 InterlockedExchange16 原子写
+extern volatile short lagEnabled, lagInbound, lagOutbound, lagTime;
+extern volatile short dropEnabled, dropInbound, dropOutbound, dropChance;
+extern volatile short throttleEnabled, throttleInbound, throttleOutbound,
+    throttleChance, throttleFrame, throttleDropThrottled;
+extern volatile short oodEnabled, oodInbound, oodOutbound, oodChance;
+extern volatile short dupEnabled, dupInbound, dupOutbound, dupChance, dupCount;
+extern volatile short tamperEnabled, tamperInbound, tamperOutbound,
+    tamperChance, tamperDoChecksum;
+extern volatile short resetEnabled, resetInbound, resetOutbound, resetChance;
+extern volatile short bandwidthEnabled, bandwidthInbound, bandwidthOutbound;
+extern volatile LONG bandwidthLimit;
+// 各破坏性模块的累计生效计数（包个数），供 status.txt 对账
+extern volatile LONG dropTotal, resetTotal, tamperTotal, dupTotal, bandwidthDropTotal;
+
+// ---- 控制通道与主线程的共享状态 ----
+// 控制线程写 filter 缓冲后置位 controlPending；主线程定时器消费后清零。
+// controlRunning 由主线程在启停时维护，控制线程只读（写 status.txt 用）。
+extern volatile short controlPending;
+extern volatile short controlFilteringOn;
+extern volatile short controlRunning;
+extern volatile short controlExitRequest; // 控制通道请求退出进程（干净停滤后关闭）
+extern char controlFilterBuf[FILTER_BUFSIZE];   // 请求用的目标 filter（仅控制线程写）
+extern char controlRunningFilter[FILTER_BUFSIZE]; // 当前运行中的 filter（仅主线程写）
+void controlStart();
+void controlStop();
 
 
 // Iup GUI

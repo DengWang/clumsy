@@ -8,9 +8,10 @@
 
 static Ihandle *inboundCheckbox, *outboundCheckbox, *chanceInput;
 
-static volatile short oodEnabled = 0,
+// 非静态：控制通道（control.c）与 UI 双路写入
+volatile short oodEnabled = 0,
     oodInbound = 1, oodOutbound = 1,
-    chance = 1000; // [0-10000]
+    oodChance = 1000; // [0-10000]
 static PacketNode *oodPacket = NULL;
 static int giveUpCnt;
 
@@ -26,7 +27,7 @@ static Ihandle *oodSetupUI() {
     IupSetAttribute(chanceInput, "VISIBLECOLUMNS", "4");
     IupSetAttribute(chanceInput, "VALUE", "10.0");
     IupSetCallback(chanceInput, "VALUECHANGED_CB", uiSyncChance);
-    IupSetAttribute(chanceInput, SYNCED_VALUE, (char*)&chance);
+    IupSetAttribute(chanceInput, SYNCED_VALUE, (char*)&oodChance);
     IupSetCallback(inboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(inboundCheckbox, SYNCED_VALUE, (char*)&oodInbound);
     IupSetCallback(outboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
@@ -112,19 +113,19 @@ static short oodProcess(PacketNode *head, PacketNode *tail) {
         PacketNode *pac = head->next;
         if (pac->next == tail) {
             // only contains a single packet, then pick it out and insert later
-            if (checkDirection(pac->addr.Outbound, oodInbound, oodOutbound) && calcChance(chance)) {
+            if (checkDirection(pac->addr.Outbound, oodInbound, oodOutbound) && calcChance(oodChance)) {
                 oodPacket = popNode(pac);
-                LOG("Ooo picked packet w/ chance %.1f%%, direction %s", chance/100.0, pac->addr.Outbound ? "OUTBOUND" : "INBOUND");
+                LOG("Ooo picked packet w/ chance %.1f%%, direction %s", oodChance/100.0, pac->addr.Outbound ? "OUTBOUND" : "INBOUND");
                 return TRUE;
             }
-        } else if (calcChance(chance)) {
+        } else if (calcChance(oodChance)) {
             // since there's already multiple packets in the queue, do a reorder will be enough
             PacketNode *first = head, *second;
             do {
                 first = nextCorrectDirectionNode(first);
                 second = nextCorrectDirectionNode(first);
                 // calculate chance per swap
-                if (first && second && calcChance(chance)) {
+                if (first && second && calcChance(oodChance)) {
                     swapNode(first, second);
                     LOG("Multiple packets OOD swapping");
                 } else {
