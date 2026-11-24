@@ -167,20 +167,19 @@ extern volatile short tamperEnabled, tamperInbound, tamperOutbound,
 extern volatile short resetEnabled, resetInbound, resetOutbound, resetChance;
 extern volatile short bandwidthEnabled, bandwidthInbound, bandwidthOutbound;
 extern volatile LONG bandwidthLimit;
-// 各破坏性模块的累计生效计数（包个数），供 status.txt 对账
+// 累计收发与破坏性模块生效计数（包个数），供 status.txt 对账
+extern volatile LONG recvTotal, sendTotal, sendFailTotal;
 extern volatile LONG dropTotal, resetTotal, tamperTotal, dupTotal, bandwidthDropTotal;
 
-// ---- 控制通道与主线程的共享状态 ----
-// 控制线程写 filter 缓冲后置位 controlPending；主线程定时器消费后清零。
-// controlRunning 由主线程在启停时维护，控制线程只读（写 status.txt 用）。
-extern volatile short controlPending;
-extern volatile short controlFilteringOn;
+// ---- 主线程控制通道 ----
 extern volatile short controlRunning;
-extern volatile short controlExitRequest; // 控制通道请求退出进程（干净停滤后关闭）
-extern char controlFilterBuf[FILTER_BUFSIZE];   // 请求用的目标 filter（仅控制线程写）
-extern char controlRunningFilter[FILTER_BUFSIZE]; // 当前运行中的 filter（仅主线程写）
+extern char controlRunningFilter[FILTER_BUFSIZE];
 void controlStart();
+void controlPoll();
 void controlStop();
+void controlTouch();
+short controlExitRequested();
+BOOL controlApplyFiltering(const char *filter, short filtering, char error[]);
 
 
 // Iup GUI

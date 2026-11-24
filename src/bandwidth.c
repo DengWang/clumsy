@@ -81,7 +81,7 @@ static Ihandle* bandwidthSetupUI() {
     if (parameterized) {
         setFromParameter(inboundCheckbox, "VALUE", NAME"-inbound");
         setFromParameter(outboundCheckbox, "VALUE", NAME"-outbound");
-        setFromParameter(bandwidthInput, "VALUE", NAME"-bandwidth");
+        setFromParameter(bandwidthInput, "VALUE", NAME"-limit");
     }
 
     return bandwidthControlsBox;
@@ -280,20 +280,20 @@ void crate_stats_update(CRateStats *rate, int32_t count, uint32_t now_ts)
 //---------------------------------------------------------------------
 int32_t crate_stats_calculate(CRateStats *rate, uint32_t now_ts)
 {
-	int32_t active_size = (int32_t)(now_ts - rate->oldest_ts + 1);
+	int32_t active_size;
+	int32_t sample_window;
 	float r;
 
 	crate_stats_evict(rate, now_ts);
-
-	if (rate->initialized == 0 || 
-		rate->sample_num <= 0 || 
-		active_size <= 1 || 
-		active_size < rate->window_size) {
-		return -1;
+	if (rate->initialized == 0 || rate->sample_num <= 0) {
+		return 0;
 	}
 
-	r = ((((float)rate->accumulated_count) * rate->scale) / 
-				rate->window_size) + 0.5f;
+	active_size = (int32_t)(now_ts - rate->oldest_ts + 1);
+	if (active_size <= 0) return 0;
+	sample_window = active_size < rate->window_size ? active_size : rate->window_size;
+	r = ((((float)rate->accumulated_count) * rate->scale) /
+				sample_window) + 0.5f;
 
 	return (int32_t)r;
 }

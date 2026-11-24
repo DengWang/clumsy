@@ -15,6 +15,7 @@
 static HANDLE divertHandle;
 static volatile short stopLooping;
 static HANDLE loopThread, clockThread, mutex;
+volatile LONG recvTotal = 0, sendTotal = 0, sendFailTotal = 0;
 
 static DWORD divertReadLoop(LPVOID arg);
 static DWORD divertClockLoop(LPVOID arg);
@@ -111,17 +112,31 @@ int divertStart(const char *filter, char buf[]) {
     mutex = CreateMutex(NULL, FALSE, NULL);
     if (mutex == NULL) {
         sprintf(buf, "Failed to create mutex (%lu)", GetLastError());
+        WinDivertClose(divertHandle);
+        divertHandle = INVALID_HANDLE_VALUE;
         return FALSE;
     }
 
     loopThread = CreateThread(NULL, 1, (LPTHREAD_START_ROUTINE)divertReadLoop, NULL, 0, NULL);
     if (loopThread == NULL) {
         sprintf(buf, "Failed to create recv loop thread (%lu)", GetLastError());
+        CloseHandle(mutex);
+        mutex = NULL;
+        WinDivertClose(divertHandle);
+        divertHandle = INVALID_HANDLE_VALUE;
         return FALSE;
     }
     clockThread = CreateThread(NULL, 1, (LPTHREAD_START_ROUTINE)divertClockLoop, NULL, 0, NULL);
     if (clockThread == NULL) {
         sprintf(buf, "Failed to create clock loop thread (%lu)", GetLastError());
+        InterlockedIncrement16(&stopLooping);
+        WinDivertClose(divertHandle);
+        WaitForSingleObject(loopThread, INFINITE);
+        CloseHandle(loopThread);
+        loopThread = NULL;
+        CloseHandle(mutex);
+        mutex = NULL;
+        divertHandle = INVALID_HANDLE_VALUE;
         return FALSE;
     }
 
@@ -148,6 +163,7 @@ static int sendAllListPackets() {
     while (!isListEmpty()) {
         pnode = popNode(tail->prev);
         sendLen = 0;
+        BOOL sentOk = FALSE;
         assert(pnode != head);
         // FIXME inbound injection on any kind of packet is failing with a very high percentage
         //       need to contact windivert auther and wait for next release
@@ -179,7 +195,12 @@ static int sendAllListPackets() {
                 }
                 resent = WinDivertSend(divertHandle, pnode->packet, pnode->packetLen, &sendLen, &(pnode->addr));
                 LOG("Resend failed inbound ICMP packets as outbound: %s", resent ? "SUCCESS" : "FAIL");
-                InterlockedExchange16(&sendState, SEND_STATUS_SEND);
+                if (resent && sendLen >= pnode->packetLen) {
+                    sentOk = TRUE;
+                    InterlockedExchange16(&sendState, SEND_STATUS_SEND);
+                } else {
+                    InterlockedExchange16(&sendState, SEND_STATUS_FAIL);
+                }
             } else {
                 InterlockedExchange16(&sendState, SEND_STATUS_FAIL);
             }
@@ -189,10 +210,15 @@ static int sendAllListPackets() {
                 LOG("Internal Error: DivertSend truncated send packet.");
                 InterlockedExchange16(&sendState, SEND_STATUS_FAIL);
             } else {
+                sentOk = TRUE;
                 InterlockedExchange16(&sendState, SEND_STATUS_SEND);
             }
         }
-
+        if (sentOk) {
+            InterlockedIncrement(&sendTotal);
+        } else {
+            InterlockedIncrement(&sendFailTotal);
+        }
 
         freeNode(pnode);
         ++sendCount;
@@ -345,6 +371,7 @@ static DWORD divertReadLoop(LPVOID arg) {
             // don't know how this can happen
             LOG("Internal Error: DivertRecv truncated recv packet."); 
         }
+        InterlockedIncrement(&recvTotal);
 
         //dumpPacket(packetBuf, readLen, &addrBuf);  
 
@@ -392,6 +419,13 @@ void divertStop() {
     LOG("Stopping...");
     InterlockedIncrement16(&stopLooping);
     WaitForMultipleObjects(2, threads, TRUE, INFINITE);
+    CloseHandle(loopThread);
+    CloseHandle(clockThread);
+    CloseHandle(mutex);
+    loopThread = NULL;
+    clockThread = NULL;
+    mutex = NULL;
+    divertHandle = INVALID_HANDLE_VALUE;
 
     LOG("Successfully waited threads and stopped.");
 }

@@ -41,6 +41,7 @@ static int uiStartCb(Ihandle *ih);
 static int uiTimerCb(Ihandle *ih);
 static int uiTimeoutCb(Ihandle *ih);
 static int uiControlTimerCb(Ihandle *ih);
+static void stopFiltering(void);
 static int uiListSelectCb(Ihandle *ih, char *text, int item, int state);
 static int uiFilterTextCb(Ihandle *ih);
 static void uiSetupModule(Module *module, Ihandle *parent);
@@ -264,7 +265,7 @@ void init(int argc, char* argv[]) {
         IupSetAttribute(timeout, "RUN", "YES");
     }
 
-    // setup control channel timer: runs always, consuming start/stop requests
+    // setup control channel timer: runs always, applying snapshots and writing status
     controlTimer = IupTimer();
     IupSetAttribute(controlTimer, "TIME", "250");
     IupSetCallback(controlTimer, "ACTION_CB", uiControlTimerCb);
@@ -282,12 +283,9 @@ void startup() {
 }
 
 void cleanup() {
-    controlStop(); // 先停控制线程，避免退出过程中继续受理请求
-
     // 超时/关窗等未经 Stop 按钮的退出路径也要停滤：放行缓冲包再退出
-    if (filteringActive) {
-        divertStop();
-    }
+    stopFiltering();
+    controlStop();
 
     IupDestroy(timer);
     IupDestroy(controlTimer);
@@ -375,15 +373,14 @@ static int uiOnDialogShow(Ihandle *ih, int state) {
     return exit ? IUP_CLOSE : IUP_DEFAULT;
 }
 
-static int uiStartCb(Ihandle *ih) {
-    char buf[MSG_BUFSIZE];
-    UNREFERENCED_PARAMETER(ih);
-    if (divertStart(IupGetAttribute(filterText, "VALUE"), buf) == 0) {
-        showStatus(buf);
-        return IUP_DEFAULT;
+static BOOL startFiltering(const char *filter, char error[]) {
+    if (filteringActive) return TRUE;
+    if (divertStart(filter, error) == 0) {
+        showStatus(error);
+        controlTouch();
+        return FALSE;
     }
 
-    // successfully started
     showStatus("Started filtering. Enable functionalities to take effect.");
     IupSetAttribute(filterText, "ACTIVE", "NO");
     IupSetAttribute(filterButton, "TITLE", "Stop");
@@ -391,22 +388,18 @@ static int uiStartCb(Ihandle *ih) {
     IupSetAttribute(timer, "RUN", "YES");
     filteringActive = 1;
     controlRunning = 1;
-    {
-        const char *cur = IupGetAttribute(filterText, "VALUE");
-        strncpy(controlRunningFilter, cur ? cur : "", FILTER_BUFSIZE - 1);
-        controlRunningFilter[FILTER_BUFSIZE - 1] = '\0';
-    }
-
-    return IUP_DEFAULT;
+    strncpy(controlRunningFilter, filter, FILTER_BUFSIZE - 1);
+    controlRunningFilter[FILTER_BUFSIZE - 1] = '\0';
+    controlTouch();
+    return TRUE;
 }
 
-static int uiStopCb(Ihandle *ih) {
+static void stopFiltering(void) {
     int ix;
-    UNREFERENCED_PARAMETER(ih);
-    
-    // try stopping
+    if (!filteringActive) return;
+
     IupSetAttribute(filterButton, "ACTIVE", "NO");
-    IupFlush(); // flush to show disabled state
+    IupFlush();
     divertStop();
 
     IupSetAttribute(filterText, "ACTIVE", "YES");
@@ -414,10 +407,9 @@ static int uiStopCb(Ihandle *ih) {
     IupSetAttribute(filterButton, "ACTIVE", "YES");
     IupSetCallback(filterButton, "ACTION", uiStartCb);
 
-    // stop timer and clean up icons
     IupSetAttribute(timer, "RUN", "NO");
     for (ix = 0; ix < MODULE_CNT; ++ix) {
-        modules[ix]->processTriggered = 0; // use = here since is threads already stopped
+        modules[ix]->processTriggered = 0;
         IupSetAttribute(modules[ix]->iconHandle, "IMAGE", "none_icon");
     }
     sendState = SEND_STATUS_NONE;
@@ -425,9 +417,38 @@ static int uiStopCb(Ihandle *ih) {
     filteringActive = 0;
     controlRunning = 0;
     controlRunningFilter[0] = '\0';
+    controlTouch();
+}
 
+static int uiStartCb(Ihandle *ih) {
+    char error[MSG_BUFSIZE];
+    UNREFERENCED_PARAMETER(ih);
+    startFiltering(IupGetAttribute(filterText, "VALUE"), error);
+    return IUP_DEFAULT;
+}
+
+static int uiStopCb(Ihandle *ih) {
+    UNREFERENCED_PARAMETER(ih);
+    stopFiltering();
     showStatus("Stopped. To begin again, edit criteria and click Start.");
     return IUP_DEFAULT;
+}
+
+BOOL controlApplyFiltering(const char *filter, short filtering, char error[]) {
+    if (filter) {
+        IupStoreAttribute(filterText, "VALUE", filter);
+    }
+    if (filtering) {
+        if (filteringActive && filter && strcmp(controlRunningFilter, filter) != 0) {
+            stopFiltering();
+        }
+        if (!filteringActive) {
+            return startFiltering(IupGetAttribute(filterText, "VALUE"), error);
+        }
+    } else if (filteringActive) {
+        stopFiltering();
+    }
+    return TRUE;
 }
 
 static int uiToggleControls(Ihandle *ih, int state) {
@@ -481,36 +502,13 @@ static int uiTimeoutCb(Ihandle *ih) {
     return IUP_CLOSE;
  }
 
-// 消费控制通道的启停/换过滤请求；divert 与 IUP 仅在主线程触碰，
-// 故请求由控制线程置位、在此执行
+// 控制文件只在主线程解析和应用，divert 与 IUP 不跨线程触碰。
 static int uiControlTimerCb(Ihandle *ih) {
     UNREFERENCED_PARAMETER(ih);
-    if (controlExitRequest) {
-        if (filteringActive) {
-            uiStopCb(filterButton); // 退出前干净停滤，缓冲包全部放行
-        }
+    controlPoll();
+    if (controlExitRequested()) {
+        stopFiltering();
         return IUP_CLOSE;
-    }
-    if (controlPending) {
-        InterlockedExchange16(&controlPending, 0);
-        if (controlFilteringOn) {
-            const char *cur = IupGetAttribute(filterText, "VALUE");
-            if (!filteringActive) {
-                // control.txt 未给 filter 时沿用当前输入框内容启动
-                if (controlFilterBuf[0] != '\0') {
-                    IupStoreAttribute(filterText, "VALUE", controlFilterBuf);
-                }
-                uiStartCb(filterButton);
-            } else if (controlFilterBuf[0] != '\0'
-                && (cur == NULL || strcmp(cur, controlFilterBuf) != 0)) {
-                // 换过滤：先干净停止（缓冲包全部放行）再以新过滤启动
-                uiStopCb(filterButton);
-                IupStoreAttribute(filterText, "VALUE", controlFilterBuf);
-                uiStartCb(filterButton);
-            }
-        } else if (filteringActive) {
-            uiStopCb(filterButton);
-        }
     }
     return IUP_DEFAULT;
 }
@@ -567,7 +565,7 @@ int main(int argc, char* argv[]) {
     LOG("Is Run As Admin: %d", IsRunAsAdmin());
     LOG("Is Elevated: %d", IsElevated());
     init(argc, argv);
-    controlStart(); // 控制通道与 GUI 并行，启动时即可响应 control.txt
+    controlStart(); // 初始化控制文件路径并立即写入带 PID 的初始状态
     startup();
     cleanup();
     return 0;

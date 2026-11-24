@@ -30,7 +30,12 @@ mkdir -p "$OUT" build/tmp
     external/iup-3.30_Win64_mingw6_lib/libiup.a \
     -L"external/WinDivert-2.2.0-$SIGN/x64" -lWinDivert \
     -lcomctl32 -lwinmm -lws2_32 -lgdi32 -lcomdlg32 -luuid -lole32
-cp "external/WinDivert-2.2.0-$SIGN/x64/WinDivert.dll" \
-   "external/WinDivert-2.2.0-$SIGN/x64/WinDivert64.sys" \
-   etc/config.txt "$OUT/"
+# 驱动加载后 Windows 可能短暂锁定文件；内容未变时不要重复覆盖。
+for runtime_file in WinDivert.dll WinDivert64.sys; do
+    src="external/WinDivert-2.2.0-$SIGN/x64/$runtime_file"
+    if [ ! -f "$OUT/$runtime_file" ] || ! cmp -s "$src" "$OUT/$runtime_file"; then
+        cp "$src" "$OUT/$runtime_file"
+    fi
+done
+cp etc/config.txt "$OUT/"
 echo "built: $OUT/clumsy.exe"

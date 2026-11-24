@@ -1,222 +1,483 @@
-// 运行时控制通道：后台线程轮询 clumsy.exe 同目录的 control.txt，
-// mtime 变化时重读并应用键值（幂等，文件可常驻、改写即生效）。
-// 模块参数直接原子写入模块变量——与 GUI 输入走同一条写路径（volatile short +
-// InterlockedExchange16），包处理热路径零改动；GUI 显示不回填，控制文件为权威。
-// 启停/换过滤不能在控制线程直接做（divert 与 IUP 仅主线程触碰），经 controlPending
-// 标志交给主线程的常驻定时器执行。每秒把运行状态与累计生效计数经临时文件+替换
-// 原子回写 status.txt，供测试脚本对账。
+// 运行时控制通道：主线程定时器轮询 clumsy.exe 同目录的 control.txt。
+// 每次文件更新先完整解析和校验，再原子应用整份配置；启停与换过滤仍在主线程执行。
+// status.txt 回写应用版本、错误、运行状态与累计计数，供控制脚本确认结果。
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
+#include <stdarg.h>
+#include <errno.h>
 #include <Windows.h>
 #include "common.h"
 
 #define CONTROL_FILE "control.txt"
 #define STATUS_FILE "status.txt"
 #define STATUS_TMP_FILE "status.txt.tmp"
-#define CONTROL_POLL_MS 200
 #define STATUS_WRITE_MS 1000
 #define CONTROL_LINE_SIZE 512
+#define CONTROL_MAX_FILE_SIZE 65536
+#define CONTROL_MAX_ENTRIES 128
 
-// 主线程消费的请求状态（controlFilterBuf 仅控制线程写；
-// controlRunning/controlRunningFilter 仅主线程写，控制线程只读）
-volatile short controlPending = 0;
-volatile short controlFilteringOn = 0;
+typedef struct {
+    char *key;
+    char *value;
+    int line;
+} ControlEntry;
+
 volatile short controlRunning = 0;
-volatile short controlExitRequest = 0;
-char controlFilterBuf[FILTER_BUFSIZE] = "";
 char controlRunningFilter[FILTER_BUFSIZE] = "";
 
-static HANDLE controlThread = NULL;
-static volatile short controlStopFlag = 0;
 static char controlPath[MAX_PATH], statusPath[MAX_PATH], statusTmpPath[MAX_PATH];
+static char controlFilterBuf[FILTER_BUFSIZE] = "";
+static char controlData[CONTROL_MAX_FILE_SIZE + 1];
+static ControlEntry controlEntries[CONTROL_MAX_ENTRIES];
+static char controlLastError[MSG_BUFSIZE] = "";
+static const char *controlApplyState = "ok";
+static DWORD controlRevision = 0, controlAppliedRevision = 0;
+static DWORD lastStatusTick = 0;
+static ULONGLONG lastContentHash = 0;
+static DWORD lastContentSize = 0;
+static FILETIME lastWriteTime = {0, 0};
+static short hasLastContent = 0;
+static short statusDirty = 1;
+static short exitRequested = 0;
 
-// on/1/true/yes 视为开，其余视为关（大小写不敏感）
-static int ciOn(const char *val) {
+static void setError(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(controlLastError, sizeof(controlLastError), fmt, args);
+    va_end(args);
+    controlLastError[sizeof(controlLastError) - 1] = '\0';
+    {
+        char *p = controlLastError;
+        while (*p) {
+            if (*p == '\r' || *p == '\n') *p = ' ';
+            ++p;
+        }
+    }
+    controlApplyState = "error";
+    statusDirty = 1;
+}
+
+void controlTouch() {
+    statusDirty = 1;
+}
+
+short controlExitRequested() {
+    return exitRequested;
+}
+
+static int parseOn(const char *value, short *result) {
     static const char *onWords[] = {"on", "1", "true", "yes"};
+    static const char *offWords[] = {"off", "0", "false", "no"};
     int ix;
     for (ix = 0; ix < 4; ++ix) {
-        if (_stricmp(val, onWords[ix]) == 0) return 1;
+        if (_stricmp(value, onWords[ix]) == 0) {
+            *result = 1;
+            return 1;
+        }
+        if (_stricmp(value, offWords[ix]) == 0) {
+            *result = 0;
+            return 1;
+        }
     }
     return 0;
 }
 
-// 百分数（支持小数）夹到 [0,100] 再放大为 [0,10000]，与 GUI chance 输入一致
-static short clampChance(const char *val) {
-    double v = atof(val);
-    if (v < 0.0) v = 0.0;
-    if (v > 100.0) v = 100.0;
-    return (short)(v * 100 + 0.5);
+static int parseInt(const char *value, int lo, int hi, int *result) {
+    char *end;
+    long parsed;
+    errno = 0;
+    parsed = strtol(value, &end, 10);
+    if (value[0] == '\0' || *end != '\0' || errno == ERANGE || parsed < lo || parsed > hi) {
+        return 0;
+    }
+    *result = (int)parsed;
+    return 1;
 }
 
-static short clampInt(const char *val, int lo, int hi) {
-    int v = atoi(val);
-    if (v < lo) v = lo;
-    if (v > hi) v = hi;
-    return (short)v;
+static int parseChance(const char *value, volatile short *result) {
+    char *end;
+    double parsed;
+    errno = 0;
+    parsed = strtod(value, &end);
+    if (value[0] == '\0' || *end != '\0' || errno == ERANGE
+        || parsed != parsed || parsed < 0.0 || parsed > 100.0) {
+        return 0;
+    }
+    InterlockedExchange16((short*)result, (short)(parsed * 100 + 0.5));
+    return 1;
 }
 
 static void writeFlag(volatile short *target, short value) {
     InterlockedExchange16((short*)target, value);
 }
 
-// 键值应用。各数值的夹限与 GUI 各输入框的 INTEGER_MAX/MIN 保持一致。
-// 未知键静默忽略（手工编辑容错）。
-static void applyKeyValue(const char *key, const char *val) {
+static int isFlagKey(const char *key) {
+    static const char *keys[] = {
+        "lag", "lag-inbound", "lag-outbound",
+        "drop", "drop-inbound", "drop-outbound",
+        "throttle", "throttle-inbound", "throttle-outbound", "throttle-drop",
+        "ood", "ood-inbound", "ood-outbound",
+        "duplicate", "duplicate-inbound", "duplicate-outbound",
+        "tamper", "tamper-inbound", "tamper-outbound", "tamper-checksum",
+        "reset", "reset-inbound", "reset-outbound",
+        "bandwidth", "bandwidth-inbound", "bandwidth-outbound"
+    };
+    size_t ix;
+    for (ix = 0; ix < sizeof(keys) / sizeof(keys[0]); ++ix) {
+        if (strcmp(key, keys[ix]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int isChanceKey(const char *key) {
+    static const char *keys[] = {
+        "drop-chance", "throttle-chance", "ood-chance", "duplicate-chance",
+        "tamper-chance", "reset-chance"
+    };
+    size_t ix;
+    for (ix = 0; ix < sizeof(keys) / sizeof(keys[0]); ++ix) {
+        if (strcmp(key, keys[ix]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int validateKeyValue(const ControlEntry *entry, short filteringRequested) {
+    const char *key = entry->key;
+    const char *value = entry->value;
+    short flag;
+    int number;
+
     if (strcmp(key, "filter") == 0) {
-        strncpy(controlFilterBuf, val, FILTER_BUFSIZE - 1);
-        controlFilterBuf[FILTER_BUFSIZE - 1] = '\0';
-    } else if (strcmp(key, "filtering") == 0) {
-        controlFilteringOn = ciOn(val) ? 1 : 0;
-        InterlockedExchange16(&controlPending, 1);
-    } else if (strcmp(key, "exit") == 0) {
-        if (ciOn(val)) controlExitRequest = 1;
-    } else if (strcmp(key, "lag") == 0) {
-        writeFlag(&lagEnabled, ciOn(val));
-    } else if (strcmp(key, "lag-inbound") == 0) {
-        writeFlag(&lagInbound, ciOn(val));
-    } else if (strcmp(key, "lag-outbound") == 0) {
-        writeFlag(&lagOutbound, ciOn(val));
-    } else if (strcmp(key, "lag-time") == 0) {
-        writeFlag(&lagTime, clampInt(val, 0, 15000));
-    } else if (strcmp(key, "drop") == 0) {
-        writeFlag(&dropEnabled, ciOn(val));
-    } else if (strcmp(key, "drop-inbound") == 0) {
-        writeFlag(&dropInbound, ciOn(val));
-    } else if (strcmp(key, "drop-outbound") == 0) {
-        writeFlag(&dropOutbound, ciOn(val));
-    } else if (strcmp(key, "drop-chance") == 0) {
-        writeFlag(&dropChance, clampChance(val));
-    } else if (strcmp(key, "throttle") == 0) {
-        writeFlag(&throttleEnabled, ciOn(val));
-    } else if (strcmp(key, "throttle-inbound") == 0) {
-        writeFlag(&throttleInbound, ciOn(val));
-    } else if (strcmp(key, "throttle-outbound") == 0) {
-        writeFlag(&throttleOutbound, ciOn(val));
-    } else if (strcmp(key, "throttle-chance") == 0) {
-        writeFlag(&throttleChance, clampChance(val));
-    } else if (strcmp(key, "throttle-frame") == 0) {
-        writeFlag(&throttleFrame, clampInt(val, 0, 1000));
-    } else if (strcmp(key, "throttle-drop") == 0) {
-        writeFlag(&throttleDropThrottled, ciOn(val));
-    } else if (strcmp(key, "ood") == 0) {
-        writeFlag(&oodEnabled, ciOn(val));
-    } else if (strcmp(key, "ood-inbound") == 0) {
-        writeFlag(&oodInbound, ciOn(val));
-    } else if (strcmp(key, "ood-outbound") == 0) {
-        writeFlag(&oodOutbound, ciOn(val));
-    } else if (strcmp(key, "ood-chance") == 0) {
-        writeFlag(&oodChance, clampChance(val));
-    } else if (strcmp(key, "duplicate") == 0) {
-        writeFlag(&dupEnabled, ciOn(val));
-    } else if (strcmp(key, "duplicate-inbound") == 0) {
-        writeFlag(&dupInbound, ciOn(val));
-    } else if (strcmp(key, "duplicate-outbound") == 0) {
-        writeFlag(&dupOutbound, ciOn(val));
-    } else if (strcmp(key, "duplicate-chance") == 0) {
-        writeFlag(&dupChance, clampChance(val));
-    } else if (strcmp(key, "duplicate-count") == 0) {
-        writeFlag(&dupCount, clampInt(val, 2, 50));
-    } else if (strcmp(key, "tamper") == 0) {
-        writeFlag(&tamperEnabled, ciOn(val));
-    } else if (strcmp(key, "tamper-inbound") == 0) {
-        writeFlag(&tamperInbound, ciOn(val));
-    } else if (strcmp(key, "tamper-outbound") == 0) {
-        writeFlag(&tamperOutbound, ciOn(val));
-    } else if (strcmp(key, "tamper-chance") == 0) {
-        writeFlag(&tamperChance, clampChance(val));
-    } else if (strcmp(key, "tamper-checksum") == 0) {
-        writeFlag(&tamperDoChecksum, ciOn(val));
-    } else if (strcmp(key, "reset") == 0) {
-        writeFlag(&resetEnabled, ciOn(val));
-    } else if (strcmp(key, "reset-inbound") == 0) {
-        writeFlag(&resetInbound, ciOn(val));
-    } else if (strcmp(key, "reset-outbound") == 0) {
-        writeFlag(&resetOutbound, ciOn(val));
-    } else if (strcmp(key, "reset-chance") == 0) {
-        writeFlag(&resetChance, clampChance(val));
-    } else if (strcmp(key, "bandwidth") == 0) {
-        writeFlag(&bandwidthEnabled, ciOn(val));
-    } else if (strcmp(key, "bandwidth-inbound") == 0) {
-        writeFlag(&bandwidthInbound, ciOn(val));
-    } else if (strcmp(key, "bandwidth-outbound") == 0) {
-        writeFlag(&bandwidthOutbound, ciOn(val));
-    } else if (strcmp(key, "bandwidth-limit") == 0) {
-        int v = atoi(val);
-        if (v < 0) v = 0;
-        if (v > 99999) v = 99999;
-        InterlockedExchange((LONG*)&bandwidthLimit, v);
+        const char *filterError = NULL;
+        UINT errorPos = 0;
+        if (value[0] == '\0') {
+            if (filteringRequested) {
+                setError("line %d: filter cannot be empty when filtering is on", entry->line);
+                return 0;
+            }
+            return 1;
+        }
+        if (strlen(value) >= FILTER_BUFSIZE) {
+            setError("line %d: filter is too long", entry->line);
+            return 0;
+        }
+        if (!WinDivertHelperCompileFilter(value, WINDIVERT_LAYER_NETWORK, NULL, 0,
+            &filterError, &errorPos)) {
+            setError("line %d: invalid filter at %u: %s", entry->line,
+                (unsigned int)errorPos, filterError ? filterError : "syntax error");
+            return 0;
+        }
+        return 1;
+    }
+    if (strcmp(key, "filtering") == 0 || strcmp(key, "exit") == 0 || isFlagKey(key)) {
+        if (!parseOn(value, &flag)) {
+            setError("line %d: %s expects on/off, got '%s'", entry->line, key, value);
+            return 0;
+        }
+        return 1;
+    }
+    if (isChanceKey(key)) {
+        if (!parseChance(value, &flag)) {
+            setError("line %d: %s expects a number in [0,100], got '%s'", entry->line, key, value);
+            return 0;
+        }
+        return 1;
+    }
+    if (strcmp(key, "lag-time") == 0) {
+        if (!parseInt(value, 0, 15000, &number)) goto invalidInt;
+        return 1;
+    }
+    if (strcmp(key, "throttle-frame") == 0) {
+        if (!parseInt(value, 0, 1000, &number)) goto invalidInt;
+        return 1;
+    }
+    if (strcmp(key, "duplicate-count") == 0) {
+        if (!parseInt(value, 2, 50, &number)) goto invalidInt;
+        return 1;
+    }
+    if (strcmp(key, "bandwidth-limit") == 0) {
+        if (!parseInt(value, 0, 99999, &number)) goto invalidInt;
+        return 1;
+    }
+    setError("line %d: unknown key '%s'", entry->line, key);
+    return 0;
+
+invalidInt:
+    setError("line %d: invalid integer for %s: '%s'", entry->line, key, value);
+    return 0;
+}
+
+static void applyKeyValue(const char *key, const char *value) {
+    short flag = 0;
+    int number = 0;
+    parseOn(value, &flag);
+
+    if (strcmp(key, "lag") == 0) writeFlag(&lagEnabled, flag);
+    else if (strcmp(key, "lag-inbound") == 0) writeFlag(&lagInbound, flag);
+    else if (strcmp(key, "lag-outbound") == 0) writeFlag(&lagOutbound, flag);
+    else if (strcmp(key, "lag-time") == 0) {
+        parseInt(value, 0, 15000, &number);
+        writeFlag(&lagTime, (short)number);
+    } else if (strcmp(key, "drop") == 0) writeFlag(&dropEnabled, flag);
+    else if (strcmp(key, "drop-inbound") == 0) writeFlag(&dropInbound, flag);
+    else if (strcmp(key, "drop-outbound") == 0) writeFlag(&dropOutbound, flag);
+    else if (strcmp(key, "drop-chance") == 0) parseChance(value, &dropChance);
+    else if (strcmp(key, "throttle") == 0) writeFlag(&throttleEnabled, flag);
+    else if (strcmp(key, "throttle-inbound") == 0) writeFlag(&throttleInbound, flag);
+    else if (strcmp(key, "throttle-outbound") == 0) writeFlag(&throttleOutbound, flag);
+    else if (strcmp(key, "throttle-chance") == 0) parseChance(value, &throttleChance);
+    else if (strcmp(key, "throttle-frame") == 0) {
+        parseInt(value, 0, 1000, &number);
+        writeFlag(&throttleFrame, (short)number);
+    } else if (strcmp(key, "throttle-drop") == 0) writeFlag(&throttleDropThrottled, flag);
+    else if (strcmp(key, "ood") == 0) writeFlag(&oodEnabled, flag);
+    else if (strcmp(key, "ood-inbound") == 0) writeFlag(&oodInbound, flag);
+    else if (strcmp(key, "ood-outbound") == 0) writeFlag(&oodOutbound, flag);
+    else if (strcmp(key, "ood-chance") == 0) parseChance(value, &oodChance);
+    else if (strcmp(key, "duplicate") == 0) writeFlag(&dupEnabled, flag);
+    else if (strcmp(key, "duplicate-inbound") == 0) writeFlag(&dupInbound, flag);
+    else if (strcmp(key, "duplicate-outbound") == 0) writeFlag(&dupOutbound, flag);
+    else if (strcmp(key, "duplicate-chance") == 0) parseChance(value, &dupChance);
+    else if (strcmp(key, "duplicate-count") == 0) {
+        parseInt(value, 2, 50, &number);
+        writeFlag(&dupCount, (short)number);
+    } else if (strcmp(key, "tamper") == 0) writeFlag(&tamperEnabled, flag);
+    else if (strcmp(key, "tamper-inbound") == 0) writeFlag(&tamperInbound, flag);
+    else if (strcmp(key, "tamper-outbound") == 0) writeFlag(&tamperOutbound, flag);
+    else if (strcmp(key, "tamper-chance") == 0) parseChance(value, &tamperChance);
+    else if (strcmp(key, "tamper-checksum") == 0) writeFlag(&tamperDoChecksum, flag);
+    else if (strcmp(key, "reset") == 0) writeFlag(&resetEnabled, flag);
+    else if (strcmp(key, "reset-inbound") == 0) writeFlag(&resetInbound, flag);
+    else if (strcmp(key, "reset-outbound") == 0) writeFlag(&resetOutbound, flag);
+    else if (strcmp(key, "reset-chance") == 0) parseChance(value, &resetChance);
+    else if (strcmp(key, "bandwidth") == 0) writeFlag(&bandwidthEnabled, flag);
+    else if (strcmp(key, "bandwidth-inbound") == 0) writeFlag(&bandwidthInbound, flag);
+    else if (strcmp(key, "bandwidth-outbound") == 0) writeFlag(&bandwidthOutbound, flag);
+    else if (strcmp(key, "bandwidth-limit") == 0) {
+        parseInt(value, 0, 99999, &number);
+        InterlockedExchange((LONG*)&bandwidthLimit, number);
     }
 }
 
-static void applyControlFile() {
-    FILE *f = fopen(controlPath, "r");
-    char line[CONTROL_LINE_SIZE];
-    if (!f) return;
-    while (fgets(line, CONTROL_LINE_SIZE, f)) {
-        char *key, *val, *eq, *end;
-        end = line + strlen(line);
-        while (end > line && isspace((unsigned char)end[-1])) *--end = '\0';
+static int parseEntries(DWORD size, int *entryCount) {
+    DWORD pos = 0;
+    int count = 0;
+    int lineNumber = 1;
+
+    if (size >= 3 && (unsigned char)controlData[0] == 0xEF
+        && (unsigned char)controlData[1] == 0xBB && (unsigned char)controlData[2] == 0xBF) {
+        pos = 3;
+    }
+    while (pos < size) {
+        DWORD start = pos;
+        DWORD lineSize;
+        char *line, *key, *value, *eq, *end;
+        while (pos < size && controlData[pos] != '\n') ++pos;
+        lineSize = pos - start;
+        if (pos < size && controlData[pos] == '\n') ++pos;
+        if (pos - start >= CONTROL_LINE_SIZE) {
+            setError("line %d exceeds %d bytes including its line ending", lineNumber, CONTROL_LINE_SIZE - 1);
+            return 0;
+        }
+        controlData[start + lineSize] = '\0';
+        line = controlData + start;
+        end = line + lineSize;
+        while (end > line && isspace((unsigned char)end[-1])) --end;
+        *end = '\0';
         key = line;
         while (isspace((unsigned char)*key)) ++key;
-        if (*key == '\0' || *key == '#') continue;
+        if (*key == '\0' || *key == '#') {
+            ++lineNumber;
+            continue;
+        }
         eq = strchr(key, '=');
-        if (!eq) continue;
+        if (!eq) {
+            setError("line %d: expected key=value", lineNumber);
+            return 0;
+        }
         *eq = '\0';
-        val = eq + 1;
-        while (isspace((unsigned char)*val)) ++val;
+        value = eq + 1;
+        while (isspace((unsigned char)*value)) ++value;
         end = eq;
-        while (end > key && isspace((unsigned char)end[-1])) *--end = '\0';
-        applyKeyValue(key, val);
+        while (end > key && isspace((unsigned char)end[-1])) --end;
+        *end = '\0';
+        if (*key == '\0') {
+            setError("line %d: empty key", lineNumber);
+            return 0;
+        }
+        if (count >= CONTROL_MAX_ENTRIES) {
+            setError("too many control entries (maximum %d)", CONTROL_MAX_ENTRIES);
+            return 0;
+        }
+        controlEntries[count].key = key;
+        controlEntries[count].value = value;
+        controlEntries[count].line = lineNumber;
+        ++count;
+        ++lineNumber;
     }
-    fclose(f);
+    *entryCount = count;
+    return 1;
+}
+
+static int readControlFile(DWORD *size, FILETIME *writeTime) {
+    HANDLE file = CreateFileA(controlPath, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD bytesRead = 0;
+    BY_HANDLE_FILE_INFORMATION info;
+    BOOL ok;
+    if (file == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+            hasLastContent = 0;
+            return 0;
+        }
+        setError("cannot open control.txt (Windows error %lu)", error);
+        return -1;
+    }
+    if (GetFileSize(file, NULL) > CONTROL_MAX_FILE_SIZE) {
+        CloseHandle(file);
+        setError("control.txt exceeds %d bytes", CONTROL_MAX_FILE_SIZE);
+        return -1;
+    }
+    if (!GetFileInformationByHandle(file, &info)) {
+        DWORD error = GetLastError();
+        CloseHandle(file);
+        setError("cannot inspect control.txt (Windows error %lu)", error);
+        return -1;
+    }
+    *writeTime = info.ftLastWriteTime;
+    ok = ReadFile(file, controlData, CONTROL_MAX_FILE_SIZE, &bytesRead, NULL);
+    if (!ok) {
+        DWORD error = GetLastError();
+        CloseHandle(file);
+        setError("cannot read control.txt (Windows error %lu)", error);
+        return -1;
+    }
+    CloseHandle(file);
+    controlData[bytesRead] = '\0';
+    *size = bytesRead;
+    return 1;
+}
+
+static ULONGLONG hashControlContent(DWORD size) {
+    ULONGLONG hash = 1469598103934665603ULL;
+    DWORD ix;
+    for (ix = 0; ix < size; ++ix) {
+        hash ^= (unsigned char)controlData[ix];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+static void applyControlFile(DWORD size, FILETIME writeTime) {
+    ULONGLONG hash = hashControlContent(size);
+    int count = 0;
+    int ix;
+    int hasFilter = 0, hasFiltering = 0;
+    short filteringRequested = controlRunning;
+    short exitValue = 0;
+    char error[MSG_BUFSIZE];
+
+    if (hasLastContent && hash == lastContentHash && size == lastContentSize
+        && CompareFileTime(&writeTime, &lastWriteTime) == 0) return;
+    hasLastContent = 1;
+    lastContentHash = hash;
+    lastContentSize = size;
+    lastWriteTime = writeTime;
+    ++controlRevision;
+    controlApplyState = "applying";
+    controlLastError[0] = '\0';
+    statusDirty = 1;
+
+    if (!parseEntries(size, &count)) goto done;
+
+    for (ix = 0; ix < count; ++ix) {
+        if (strcmp(controlEntries[ix].key, "filtering") == 0) {
+            parseOn(controlEntries[ix].value, &filteringRequested);
+            hasFiltering = 1;
+        }
+    }
+    for (ix = 0; ix < count; ++ix) {
+        if (!validateKeyValue(&controlEntries[ix], filteringRequested)) goto done;
+        if (strcmp(controlEntries[ix].key, "filter") == 0) hasFilter = 1;
+    }
+
+    for (ix = 0; ix < count; ++ix) {
+        const char *key = controlEntries[ix].key;
+        const char *value = controlEntries[ix].value;
+        if (strcmp(key, "filter") == 0) {
+            strncpy(controlFilterBuf, value, FILTER_BUFSIZE - 1);
+            controlFilterBuf[FILTER_BUFSIZE - 1] = '\0';
+        } else if (strcmp(key, "exit") == 0) {
+            parseOn(value, &exitValue);
+        } else if (strcmp(key, "filtering") != 0) {
+            applyKeyValue(key, value);
+        }
+    }
+
+    if (exitValue) {
+        exitRequested = 1;
+    } else if (hasFilter || hasFiltering) {
+        error[0] = '\0';
+        if (!controlApplyFiltering(hasFilter ? controlFilterBuf : NULL, filteringRequested, error)) {
+            setError("%s", error[0] ? error : "failed to apply filtering state");
+            goto done;
+        }
+    }
+    controlApplyState = "ok";
+
+done:
+    controlAppliedRevision = controlRevision;
+    statusDirty = 1;
 }
 
 static void writeStatusFile() {
     FILE *f = fopen(statusTmpPath, "w");
     if (!f) return;
+    fprintf(f, "pid=%lu\n", (unsigned long)GetCurrentProcessId());
     fprintf(f, "running=%s\n", controlRunning ? "yes" : "no");
     fprintf(f, "filter=%s\n", controlRunning ? controlRunningFilter : "");
-    fprintf(f, "lag=%s lag-time=%d\n", lagEnabled ? "on" : "off", lagTime);
-    fprintf(f, "drop=%s drop-chance=%.1f\n", dropEnabled ? "on" : "off", dropChance / 100.0);
-    fprintf(f, "throttle=%s throttle-frame=%d throttle-drop=%s\n",
-        throttleEnabled ? "on" : "off", throttleFrame, throttleDropThrottled ? "on" : "off");
-    fprintf(f, "ood=%s ood-chance=%.1f\n", oodEnabled ? "on" : "off", oodChance / 100.0);
-    fprintf(f, "duplicate=%s duplicate-count=%d\n", dupEnabled ? "on" : "off", dupCount);
-    fprintf(f, "tamper=%s\n", tamperEnabled ? "on" : "off");
-    fprintf(f, "reset=%s reset-chance=%.1f\n", resetEnabled ? "on" : "off", resetChance / 100.0);
-    fprintf(f, "bandwidth=%s bandwidth-limit=%d\n",
-        bandwidthEnabled ? "on" : "off", (int)bandwidthLimit);
+    fprintf(f, "revision=%lu applied_revision=%lu apply_state=%s\n",
+        (unsigned long)controlRevision, (unsigned long)controlAppliedRevision, controlApplyState);
+    fprintf(f, "last_error=%s\n", controlLastError);
+    fprintf(f, "lag=%s lag-inbound=%s lag-outbound=%s lag-time=%d\n",
+        lagEnabled ? "on" : "off", lagInbound ? "on" : "off",
+        lagOutbound ? "on" : "off", lagTime);
+    fprintf(f, "drop=%s drop-inbound=%s drop-outbound=%s drop-chance=%.2f\n",
+        dropEnabled ? "on" : "off", dropInbound ? "on" : "off",
+        dropOutbound ? "on" : "off", dropChance / 100.0);
+    fprintf(f, "throttle=%s throttle-inbound=%s throttle-outbound=%s throttle-chance=%.2f throttle-frame=%d throttle-drop=%s\n",
+        throttleEnabled ? "on" : "off", throttleInbound ? "on" : "off",
+        throttleOutbound ? "on" : "off", throttleChance / 100.0,
+        throttleFrame, throttleDropThrottled ? "on" : "off");
+    fprintf(f, "ood=%s ood-inbound=%s ood-outbound=%s ood-chance=%.2f\n",
+        oodEnabled ? "on" : "off", oodInbound ? "on" : "off",
+        oodOutbound ? "on" : "off", oodChance / 100.0);
+    fprintf(f, "duplicate=%s duplicate-inbound=%s duplicate-outbound=%s duplicate-chance=%.2f duplicate-count=%d\n",
+        dupEnabled ? "on" : "off", dupInbound ? "on" : "off",
+        dupOutbound ? "on" : "off", dupChance / 100.0, dupCount);
+    fprintf(f, "tamper=%s tamper-inbound=%s tamper-outbound=%s tamper-chance=%.2f tamper-checksum=%s\n",
+        tamperEnabled ? "on" : "off", tamperInbound ? "on" : "off",
+        tamperOutbound ? "on" : "off", tamperChance / 100.0,
+        tamperDoChecksum ? "on" : "off");
+    fprintf(f, "reset=%s reset-inbound=%s reset-outbound=%s reset-chance=%.2f\n",
+        resetEnabled ? "on" : "off", resetInbound ? "on" : "off",
+        resetOutbound ? "on" : "off", resetChance / 100.0);
+    fprintf(f, "bandwidth=%s bandwidth-inbound=%s bandwidth-outbound=%s bandwidth-limit=%d\n",
+        bandwidthEnabled ? "on" : "off", bandwidthInbound ? "on" : "off",
+        bandwidthOutbound ? "on" : "off", (int)bandwidthLimit);
+    fprintf(f, "recv_total=%ld send_total=%ld send_fail_total=%ld\n",
+        (long)recvTotal, (long)sendTotal, (long)sendFailTotal);
     fprintf(f, "drop_total=%ld dup_total=%ld tamper_total=%ld reset_total=%ld bandwidth_drop_total=%ld\n",
         (long)dropTotal, (long)dupTotal, (long)tamperTotal,
         (long)resetTotal, (long)bandwidthDropTotal);
-    fclose(f);
-    MoveFileExA(statusTmpPath, statusPath, MOVEFILE_REPLACE_EXISTING);
-}
-
-static DWORD WINAPI controlLoop(LPVOID arg) {
-    FILETIME lastMtime;
-    FILETIME zeroTime = {0, 0};
-    DWORD lastStatusTick = 0;
-    UNREFERENCED_PARAMETER(arg);
-    lastMtime = zeroTime; // 初次轮询即读取已存在的 control.txt（支持启动即生效）
-    while (!controlStopFlag) {
-        WIN32_FILE_ATTRIBUTE_DATA fad;
-        DWORD now = GetTickCount();
-        if (GetFileAttributesExA(controlPath, GetFileExInfoStandard, &fad)) {
-            if (CompareFileTime(&fad.ftLastWriteTime, &lastMtime) != 0) {
-                lastMtime = fad.ftLastWriteTime;
-                applyControlFile();
-            }
-        }
-        if (now - lastStatusTick >= STATUS_WRITE_MS) {
-            lastStatusTick = now;
-            writeStatusFile();
-        }
-        Sleep(CONTROL_POLL_MS);
+    if (ferror(f) || fclose(f) != 0) return;
+    if (!MoveFileExA(statusTmpPath, statusPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        LOG("Failed to replace status file (%lu)", GetLastError());
     }
-    return 0;
 }
 
 void controlStart() {
@@ -225,19 +486,29 @@ void controlStart() {
     GetModuleFileNameA(NULL, path, MAX_PATH);
     p = strrchr(path, '\\');
     if (!p) p = strrchr(path, '/');
+    if (!p) p = path - 1;
     strcpy(controlPath, path);
     strcpy(controlPath + (p + 1 - path), CONTROL_FILE);
     strcpy(statusPath, path);
     strcpy(statusPath + (p + 1 - path), STATUS_FILE);
     strcpy(statusTmpPath, path);
     strcpy(statusTmpPath + (p + 1 - path), STATUS_TMP_FILE);
-    controlThread = CreateThread(NULL, 0, controlLoop, NULL, 0, NULL);
+    writeStatusFile();
+}
+
+void controlPoll() {
+    DWORD now = GetTickCount();
+    DWORD size = 0;
+    FILETIME writeTime = {0, 0};
+    int readResult = readControlFile(&size, &writeTime);
+    if (readResult > 0) applyControlFile(size, writeTime);
+    if (statusDirty || now - lastStatusTick >= STATUS_WRITE_MS) {
+        lastStatusTick = now;
+        statusDirty = 0;
+        writeStatusFile();
+    }
 }
 
 void controlStop() {
-    if (!controlThread) return;
-    controlStopFlag = 1;
-    WaitForSingleObject(controlThread, INFINITE);
-    CloseHandle(controlThread);
-    controlThread = NULL;
+    writeStatusFile();
 }
