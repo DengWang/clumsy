@@ -32,12 +32,12 @@ static INLINE_FUNCTION short isBufEmpty() {
 
 static Ihandle *throttleSetupUI() {
     Ihandle *throttleControlsBox = IupHbox(
-        dropThrottledCheckbox = IupToggle("Drop Throttled", NULL),
-        IupLabel("Timeframe(ms):"),
+        dropThrottledCheckbox = IupToggle("窗口丢包", NULL),
+        IupLabel("时间窗(ms):"),
         frameInput = IupText(NULL),
-        inboundCheckbox = IupToggle("Inbound", NULL),
-        outboundCheckbox = IupToggle("Outbound", NULL),
-        IupLabel("Chance(%):"),
+        inboundCheckbox = IupToggle("入站", NULL),
+        outboundCheckbox = IupToggle("出站", NULL),
+        IupLabel("概率(%):"),
         chanceInput = IupText(NULL),
         NULL
         );
@@ -46,12 +46,16 @@ static Ihandle *throttleSetupUI() {
     IupSetAttribute(chanceInput, "VALUE", "10.0");
     IupSetCallback(chanceInput, "VALUECHANGED_CB", uiSyncChance);
     IupSetAttribute(chanceInput, SYNCED_VALUE, (char*)&throttleChance);
+    IupSetAttribute(chanceInput, INPUT_HINT_KIND, "chance");
+    IupSetAttribute(chanceInput, "TIP", "0~100%；启动聚束的概率");
     IupSetCallback(inboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(inboundCheckbox, SYNCED_VALUE, (char*)&throttleInbound);
     IupSetCallback(outboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(outboundCheckbox, SYNCED_VALUE, (char*)&throttleOutbound);
     IupSetCallback(dropThrottledCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(dropThrottledCheckbox, SYNCED_VALUE, (char*)&throttleDropThrottled);
+    IupSetAttribute(dropThrottledCheckbox, INPUT_HINT, "窗口丢包开启时，时间窗结束丢弃聚束包；关闭时放行");
+    IupSetAttribute(dropThrottledCheckbox, "TIP", "窗口结束丢包而非放行");
 
     // sync throttle packet number
     IupSetAttribute(frameInput, "VISIBLECOLUMNS", "3");
@@ -60,6 +64,8 @@ static Ihandle *throttleSetupUI() {
     IupSetAttribute(frameInput, SYNCED_VALUE, (char*)&throttleFrame);
     IupSetAttribute(frameInput, INTEGER_MAX, TIME_MAX);
     IupSetAttribute(frameInput, INTEGER_MIN, TIME_MIN);
+    IupSetAttribute(frameInput, INPUT_HINT_KIND, "throttle-frame");
+    IupSetAttribute(frameInput, "TIP", "0~1000ms；匹配包在时间窗内聚束");
 
     // enable by default to avoid confusing
     IupSetAttribute(inboundCheckbox, "VALUE", "ON");
@@ -157,7 +163,7 @@ THROTTLE_START:
 }
 
 Module throttleModule = {
-    "Throttle",
+    "聚束",
     NAME,
     (short*)&throttleEnabled,
     throttleSetupUI,
@@ -165,5 +171,5 @@ Module throttleModule = {
     throttleCloseDown,
     throttleProcess,
     // runtime fields
-    0, 0, NULL
+    0, 0, NULL, NULL, NULL
 };

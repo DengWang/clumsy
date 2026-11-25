@@ -16,10 +16,10 @@ volatile LONG tamperTotal = 0; // 累计篡改包数，供 status.txt 对账
 
 static Ihandle* tamperSetupUI() {
     Ihandle *dupControlsBox = IupHbox(
-        checksumCheckbox = IupToggle("Redo Checksum", NULL),
-        inboundCheckbox = IupToggle("Inbound", NULL),
-        outboundCheckbox = IupToggle("Outbound", NULL),
-        IupLabel("Chance(%):"),
+        checksumCheckbox = IupToggle("重算校验和", NULL),
+        inboundCheckbox = IupToggle("入站", NULL),
+        outboundCheckbox = IupToggle("出站", NULL),
+        IupLabel("概率(%):"),
         chanceInput = IupText(NULL),
         NULL
         );
@@ -28,6 +28,8 @@ static Ihandle* tamperSetupUI() {
     IupSetAttribute(chanceInput, "VALUE", "10.0");
     IupSetCallback(chanceInput, "VALUECHANGED_CB", uiSyncChance);
     IupSetAttribute(chanceInput, SYNCED_VALUE, (char*)&tamperChance);
+    IupSetAttribute(chanceInput, INPUT_HINT_KIND, "chance");
+    IupSetAttribute(chanceInput, "TIP", "0~100%；匹配包载荷篡改概率");
     IupSetCallback(inboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(inboundCheckbox, SYNCED_VALUE, (char*)&tamperInbound);
     IupSetCallback(outboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
@@ -35,6 +37,7 @@ static Ihandle* tamperSetupUI() {
     // sync doChecksum
     IupSetCallback(checksumCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(checksumCheckbox, SYNCED_VALUE, (char*)&tamperDoChecksum);
+    IupSetAttribute(checksumCheckbox, "TIP", "篡改载荷后重算校验和；关闭可模拟校验和错误");
 
     // enable by default to avoid confusing
     IupSetAttribute(inboundCheckbox, "VALUE", "ON");
@@ -124,7 +127,7 @@ static short tamperProcess(PacketNode *head, PacketNode *tail) {
 }
 
 Module tamperModule = {
-    "Tamper",
+    "篡改",
     NAME,
     (short*)&tamperEnabled,
     tamperSetupUI,
@@ -132,5 +135,5 @@ Module tamperModule = {
     tamperCloseDown,
     tamperProcess,
     // runtime fields
-    0, 0, NULL
+    0, 0, NULL, NULL, NULL
 };

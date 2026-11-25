@@ -1,4 +1,7 @@
 #include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <ctype.h>
 #include <Windows.h>
 #include "iup.h"
 #include "common.h"
@@ -26,55 +29,75 @@ void endTimePeriod() {
 }
 
 
-// shared callbacks
+static int invalidInputCount = 0;
+
+void uiSetInputValidity(Ihandle *ih, int valid, const char *error) {
+    const char *previous = IupGetAttribute(ih, INPUT_VALID);
+    int wasValid = previous == NULL || strcmp(previous, "YES") == 0;
+    if (wasValid && !valid) ++invalidInputCount;
+    if (!wasValid && valid) --invalidInputCount;
+    IupSetAttribute(ih, INPUT_VALID, valid ? "YES" : "NO");
+    IupStoreAttribute(ih, INPUT_ERROR, valid || !error ? "" : error);
+    uiUpdateInputHint(ih);
+    uiUpdateActionAvailability();
+}
+
+int uiInputsValid() {
+    return invalidInputCount == 0;
+}
+
+static int parseIntegerInput(const char *text, int *value) {
+    char *end;
+    long parsed;
+    errno = 0;
+    parsed = strtol(text, &end, 10);
+    while (isspace((unsigned char)*end)) ++end;
+    if (text[0] == '\0' || *end != '\0' || errno == ERANGE || parsed < -2147483647L - 1 || parsed > 2147483647L) {
+        return 0;
+    }
+    *value = (int)parsed;
+    return 1;
+}
+
 int uiSyncChance(Ihandle *ih) {
-    char valueBuf[8];
-    float value = IupGetFloat(ih, "VALUE"), newValue = value;
     short *chancePtr = (short*)IupGetAttribute(ih, SYNCED_VALUE);
-    if (newValue > 100.0f) {
-       newValue = 100.0f;
-    } else if (newValue < 0) {
-       newValue = 0.0f;
+    const char *text = IupGetAttribute(ih, "VALUE");
+    char *end;
+    double value;
+    errno = 0;
+    value = strtod(text, &end);
+    while (isspace((unsigned char)*end)) ++end;
+    if (text[0] == '\0' || *end != '\0' || errno == ERANGE
+        || value != value || value < 0.0 || value > 100.0) {
+        uiSetInputValidity(ih, 0, "概率需要 0~100 的数字，单位 %");
+        return IUP_DEFAULT;
     }
-    if (newValue != value) { // equality compare is fine since newValue is a copy of value
-        sprintf(valueBuf, "%.1f", newValue);
-        IupStoreAttribute(ih, "VALUE", valueBuf);
-        // put caret at end to enable editing while normalizing
-        IupStoreAttribute(ih, "CARET", "10");
-    }
-    // and sync chance value
-    InterlockedExchange16(chancePtr, (short)(newValue * 100));
+    InterlockedExchange16(chancePtr, (short)(value * 100 + 0.5));
+    uiSetInputValidity(ih, 1, NULL);
     return IUP_DEFAULT;
 }
 
-// shared callbacks
 int uiSyncInt32(Ihandle *ih) {
     LONG *integerPointer = (LONG*)IupGetAttribute(ih, SYNCED_VALUE);
     const int maxValue = IupGetInt(ih, INTEGER_MAX);
     const int minValue = IupGetInt(ih, INTEGER_MIN);
-    // normalize input into [min, max]
-    int value = IupGetInt(ih, "VALUE"), newValue = value;
-    char valueBuf[8];
-    if (newValue > maxValue) {
-        newValue = maxValue;
-    } else if (newValue < minValue) {
-        newValue = minValue;
+    const char *text = IupGetAttribute(ih, "VALUE");
+    char error[128];
+    int value;
+    if (!parseIntegerInput(text, &value) || value < minValue || value > maxValue) {
+        snprintf(error, sizeof(error), "需要 %d~%d 的整数，当前为 '%s'", minValue, maxValue, text);
+        uiSetInputValidity(ih, 0, error);
+        return IUP_DEFAULT;
     }
-    // test for 0 as for empty input
-    if (newValue != value && value != 0) {
-        sprintf(valueBuf, "%d", newValue);
-        IupStoreAttribute(ih, "VALUE", valueBuf);
-        // put caret at end to enable editing while normalizing
-        IupStoreAttribute(ih, "CARET", "10");
-    }
-    // sync back
-    InterlockedExchange(integerPointer, newValue);
+    InterlockedExchange(integerPointer, value);
+    uiSetInputValidity(ih, 1, NULL);
     return IUP_DEFAULT;
 }
 
 int uiSyncToggle(Ihandle *ih, int state) {
     short *togglePtr = (short*)IupGetAttribute(ih, SYNCED_VALUE);
     InterlockedExchange16(togglePtr, I2S(state));
+    uiUpdateInputHint(ih);
     return IUP_DEFAULT;
 }
 
@@ -82,23 +105,16 @@ int uiSyncInteger(Ihandle *ih) {
     short *integerPointer = (short*)IupGetAttribute(ih, SYNCED_VALUE);
     const int maxValue = IupGetInt(ih, INTEGER_MAX);
     const int minValue = IupGetInt(ih, INTEGER_MIN);
-    // normalize input into [min, max]
-    int value = IupGetInt(ih, "VALUE"), newValue = value;
-    char valueBuf[8];
-    if (newValue > maxValue) {
-        newValue = maxValue;
-    } else if (newValue < minValue) {
-        newValue = minValue;
+    const char *text = IupGetAttribute(ih, "VALUE");
+    char error[128];
+    int value;
+    if (!parseIntegerInput(text, &value) || value < minValue || value > maxValue) {
+        snprintf(error, sizeof(error), "需要 %d~%d 的整数，当前为 '%s'", minValue, maxValue, text);
+        uiSetInputValidity(ih, 0, error);
+        return IUP_DEFAULT;
     }
-    // test for 0 as for empty input
-    if (newValue != value && value != 0) {
-        sprintf(valueBuf, "%d", newValue);
-        IupStoreAttribute(ih, "VALUE", valueBuf);
-        // put caret at end to enable editing while normalizing
-        IupStoreAttribute(ih, "CARET", "10");
-    }
-    // sync back
-    InterlockedExchange16(integerPointer, (short)newValue);
+    InterlockedExchange16(integerPointer, (short)value);
+    uiSetInputValidity(ih, 1, NULL);
     return IUP_DEFAULT;
 }
 

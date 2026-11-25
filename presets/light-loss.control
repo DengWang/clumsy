@@ -1,0 +1,3 @@
+# 轻微丢包：1%
+drop=on
+drop-chance=1

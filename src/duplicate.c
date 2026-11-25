@@ -18,11 +18,11 @@ volatile LONG dupTotal = 0; // 累计复制出的额外包数，供 status.txt �
 
 static Ihandle* dupSetupUI() {
     Ihandle *dupControlsBox = IupHbox(
-        IupLabel("Count:"),
+        IupLabel("总份数:"),
         countInput = IupText(NULL),
-        inboundCheckbox = IupToggle("Inbound", NULL),
-        outboundCheckbox = IupToggle("Outbound", NULL),
-        IupLabel("Chance(%):"),
+        inboundCheckbox = IupToggle("入站", NULL),
+        outboundCheckbox = IupToggle("出站", NULL),
+        IupLabel("概率(%):"),
         chanceInput = IupText(NULL),
         NULL
         );
@@ -31,6 +31,8 @@ static Ihandle* dupSetupUI() {
     IupSetAttribute(chanceInput, "VALUE", "10.0");
     IupSetCallback(chanceInput, "VALUECHANGED_CB", uiSyncChance);
     IupSetAttribute(chanceInput, SYNCED_VALUE, (char*)&dupChance);
+    IupSetAttribute(chanceInput, INPUT_HINT_KIND, "chance");
+    IupSetAttribute(chanceInput, "TIP", "0~100%；匹配包的重复概率");
     IupSetCallback(inboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(inboundCheckbox, SYNCED_VALUE, (char*)&dupInbound);
     IupSetCallback(outboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
@@ -42,6 +44,8 @@ static Ihandle* dupSetupUI() {
     IupSetAttribute(countInput, SYNCED_VALUE, (char*)&dupCount);
     IupSetAttribute(countInput, INTEGER_MAX, COPIES_MAX);
     IupSetAttribute(countInput, INTEGER_MIN, COPIES_MIN);
+    IupSetAttribute(countInput, INPUT_HINT_KIND, "duplicate");
+    IupSetAttribute(countInput, "TIP", "2~50；2 表示原包 + 1 个额外副本");
 
     // enable by default to avoid confusing
     IupSetAttribute(inboundCheckbox, "VALUE", "ON");
@@ -88,7 +92,7 @@ static short dupProcess(PacketNode *head, PacketNode *tail) {
 }
 
 Module dupModule = {
-    "Duplicate",
+    "重复包",
     NAME,
     (short*)&dupEnabled,
     dupSetupUI,
@@ -96,5 +100,5 @@ Module dupModule = {
     dupCloseDown,
     dupProcess,
     // runtime fields
-    0, 0, NULL
+    0, 0, NULL, NULL, NULL
 };

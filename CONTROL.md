@@ -13,6 +13,8 @@ clumsy 在 GUI 与命令行启动参数之外提供**文件控制通道**。主�
 | `filter` | WinDivert 过滤表达式 | 过滤串变化且正在开滤时，执行“干净停止→新过滤启动” |
 | `filtering` | on/off | 开关过滤（幂等）；启动时写在文件里即开滤 |
 | `exit` | on/off | `on` 请求退出进程，先干净停滤并放行缓冲包 |
+| `preset-name` | 字母/数字/`-`/`_` | 当前场景名称，仅用于状态展示 |
+| `duration-ms` | 0~86400000 ms | 成功开滤后启动倒计时，到期干净停滤；必须配合 filtering=on，0 表示不定时 |
 
 各模块（`<m>` = lag/drop/throttle/ood/duplicate/tamper/reset/bandwidth）：
 
@@ -33,7 +35,19 @@ clumsy 在 GUI 与命令行启动参数之外提供**文件控制通道**。主�
 
 未知键、缺少 `=`、非法布尔值、越界数值和错误过滤表达式都会使**整份配置不生效**，错误写入
 `last_error`；旧配置和当前过滤状态保持不变。修正文件后会生成新版本并重新应用。
-GUI 显示不回填，控制文件为权威；模块启停由包处理主循环按边沿自动装载/卸载。
+外部 control.txt 的模块编辑暂不回填 GUI，模块状态以 status.txt 为准；模块启停由包处理主循环按边沿自动装载/卸载。GUI 选择或应用预设时会刷新对应参数预览，预览本身不启动过滤。
+
+每次成功应用新配置都会取消旧倒计时；新配置含 `duration-ms` 时重新计时。普通 `set` 合并写会移除未显式指定的 duration-ms，避免意外延长旧场景。`stop` 和 `exit` 会清除时长。
+
+## 弱网预设
+
+exe 同目录 `presets/*.control` 复用模块键值格式，但禁止包含 filter/filtering/exit/duration-ms/preset-name。
+应用预设时先恢复全模块默认关闭和双向方向，再覆盖预设文件参数，避免上个场景残留。
+GUI 已汉化，提供场景下拉框、应用并启动、定时应用和独立的停止并恢复；高级参数始终在高级参数区显示。
+`blackout` 为 100% 丢包，必须指定大于 0 的时长。GUI 输入框提供单位、范围、动态换算和即时错误提示；鼠标悬停模块名称可查看实际包处理行为。
+过滤目标使用多行编辑区，提供回环 UDP 示例、即时语法检查和 loopback/inbound 误用提示；启动前会把多行内容整理为单行。
+非法输入和控制文件错误会在过滤区正下方红色显示，修正并应用成功后恢复普通提示；错误配置不会改变当前运行状态。
+程序使用 Windows GUI 子系统，启动时不显示额外控制台窗口。
 
 ## status.txt 回读
 
@@ -41,12 +55,14 @@ GUI 显示不回填，控制文件为权威；模块启停由包处理主循环�
 |---|---|
 | `pid` | 写入状态的 clumsy 进程 PID，用于排除历史状态文件 |
 | `running` / `filter` | 当前是否开滤及实际生效的过滤串；停滤时 filter 为空 |
+| `preset` / `remaining-ms` | 当前场景名称与剩余毫秒数，非定时场景为 0 |
 | `revision` / `applied_revision` | 最新配置版本与已处理版本，两者相等表示本次已有处理结果 |
 | `apply_state` | `ok` 或 `error`；`error` 时查看 `last_error` |
 | 各模块键值 | 开关、方向和参数的实际快照 |
 | `recv_total` | 过滤表达式累计匹配并捕获的包数；不增长表示零匹配 |
 | `send_total` / `send_fail_total` | 成功重注入与重注入失败的累计包数 |
 | `drop_total` / `dup_total` / `tamper_total` / `reset_total` / `bandwidth_drop_total` | 各破坏性模块累计生效包数 |
+| `scene_recv_total` / `scene_drop_total` / `scene_send_fail_total` | 当前场景开始后的计数增量 |
 
 ## 推荐控制方式
 
@@ -58,6 +74,7 @@ $filter = 'outbound and loopback and udp and (udp.DstPort == 5055 or udp.SrcPort
 
 powershell -NoProfile -File $ctrl start -Filter $filter
 powershell -NoProfile -File $ctrl set lag=on lag-time=300 drop=on drop-chance=2
+powershell -NoProfile -File $ctrl preset balanced -Duration 10
 powershell -NoProfile -File $ctrl status
 powershell -NoProfile -File $ctrl stop
 powershell -NoProfile -File $ctrl exit
@@ -73,5 +90,6 @@ powershell -NoProfile -File $ctrl exit
 ## 构建与运行
 
 - 构建：`bash scripts/build-mingw.sh`（MinGW-w64 工具链，默认 `E:\Download\mingw64`，可用 `GCC`/`WINDRES` 覆盖；`SIGN=A/B/C`、`CONF=Release|Debug`）。
+- 源文件统一使用 UTF-8；构建参数 `-fexec-charset=GBK` 适配旧版 IUP 的系统 ANSI 界面，`-mwindows` 隐藏额外控制台。
 - 运行必须提权（WinDivert 驱动）；命令行参数化模式（如 `--filter ...`）要求进程已提权否则静默退出。
 - 产物目录需可写（control.txt/status.txt 就近读写）。

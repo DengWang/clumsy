@@ -56,9 +56,9 @@ static CRateStats *rateStats = NULL;
 
 static Ihandle* bandwidthSetupUI() {
     Ihandle *bandwidthControlsBox = IupHbox(
-        inboundCheckbox = IupToggle("Inbound", NULL),
-        outboundCheckbox = IupToggle("Outbound", NULL),
-        IupLabel("Limit(KB/s):"),
+        inboundCheckbox = IupToggle("入站", NULL),
+        outboundCheckbox = IupToggle("出站", NULL),
+        IupLabel("上限(KB/s):"),
         bandwidthInput = IupText(NULL),
         NULL
     );
@@ -69,6 +69,8 @@ static Ihandle* bandwidthSetupUI() {
     IupSetAttribute(bandwidthInput, SYNCED_VALUE, (char*)&bandwidthLimit);
     IupSetAttribute(bandwidthInput, INTEGER_MAX, BANDWIDTH_MAX);
     IupSetAttribute(bandwidthInput, INTEGER_MIN, BANDWIDTH_MIN);
+    IupSetAttribute(bandwidthInput, INPUT_HINT_KIND, "bandwidth");
+    IupSetAttribute(bandwidthInput, "TIP", "0~99999 KB/s；0 表示匹配包全部丢弃");
     IupSetCallback(inboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(inboundCheckbox, SYNCED_VALUE, (char*)&bandwidthInbound);
     IupSetCallback(outboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
@@ -148,7 +150,7 @@ static short bandwidthProcess(PacketNode *head, PacketNode* tail) {
 // module
 //---------------------------------------------------------------------
 Module bandwidthModule = {
-    "Bandwidth",
+    "限带宽",
     NAME,
     (short*)&bandwidthEnabled,
     bandwidthSetupUI,
@@ -156,7 +158,7 @@ Module bandwidthModule = {
     bandwidthCloseDown,
     bandwidthProcess,
     // runtime fields
-    0, 0, NULL
+    0, 0, NULL, NULL, NULL
 };
 
 

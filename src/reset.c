@@ -30,10 +30,10 @@ static int resetSetRSTNextButtonCb(Ihandle *ih) {
 
 static Ihandle* resetSetupUI() {
     Ihandle *dupControlsBox = IupHbox(
-        rstButton = IupButton("RST next packet", NULL),
-        inboundCheckbox = IupToggle("Inbound", NULL),
-        outboundCheckbox = IupToggle("Outbound", NULL),
-        IupLabel("Chance(%):"),
+        rstButton = IupButton("重置下一包", NULL),
+        inboundCheckbox = IupToggle("入站", NULL),
+        outboundCheckbox = IupToggle("出站", NULL),
+        IupLabel("概率(%):"),
         chanceInput = IupText(NULL),
         NULL
         );
@@ -42,12 +42,15 @@ static Ihandle* resetSetupUI() {
     IupSetAttribute(chanceInput, "VALUE", "0");
     IupSetCallback(chanceInput, "VALUECHANGED_CB", uiSyncChance);
     IupSetAttribute(chanceInput, SYNCED_VALUE, (char*)&resetChance);
+    IupSetAttribute(chanceInput, INPUT_HINT_KIND, "chance");
+    IupSetAttribute(chanceInput, "TIP", "0~100%；匹配 TCP 包设置 RST 的概率");
     IupSetCallback(inboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(inboundCheckbox, SYNCED_VALUE, (char*)&resetInbound);
     IupSetCallback(outboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(outboundCheckbox, SYNCED_VALUE, (char*)&resetOutbound);
     IupSetCallback(rstButton, "ACTION", resetSetRSTNextButtonCb);
     IupSetAttribute(rstButton, "PADDING", "4x");
+    IupSetAttribute(rstButton, "TIP", "仅对下一个匹配 TCP 包设置 RST，不改变概率配置");
 
     // enable by default to avoid confusing
     IupSetAttribute(inboundCheckbox, "VALUE", "ON");
@@ -116,7 +119,7 @@ static short resetProcess(PacketNode *head, PacketNode *tail) {
 }
 
 Module resetModule = {
-    "Set TCP RST",
+    "TCP 重置",
     NAME,
     (short*)&resetEnabled,
     resetSetupUI,
@@ -124,5 +127,5 @@ Module resetModule = {
     resetCloseDown,
     resetProcess,
     // runtime fields
-    0, 0, NULL
+    0, 0, NULL, NULL, NULL
 };

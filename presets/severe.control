@@ -1,0 +1,5 @@
+# 恶劣弱网：400ms + 5% 丢包
+lag=on
+lag-time=400
+drop=on
+drop-chance=5

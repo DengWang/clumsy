@@ -17,9 +17,9 @@ static int giveUpCnt;
 
 static Ihandle *oodSetupUI() {
     Ihandle *oodControlsBox = IupHbox(
-        inboundCheckbox = IupToggle("Inbound", NULL),
-        outboundCheckbox = IupToggle("Outbound", NULL),
-        IupLabel("Chance(%):"),
+        inboundCheckbox = IupToggle("入站", NULL),
+        outboundCheckbox = IupToggle("出站", NULL),
+        IupLabel("概率(%):"),
         chanceInput = IupText(NULL),
         NULL
     );
@@ -28,6 +28,8 @@ static Ihandle *oodSetupUI() {
     IupSetAttribute(chanceInput, "VALUE", "10.0");
     IupSetCallback(chanceInput, "VALUECHANGED_CB", uiSyncChance);
     IupSetAttribute(chanceInput, SYNCED_VALUE, (char*)&oodChance);
+    IupSetAttribute(chanceInput, INPUT_HINT_KIND, "chance");
+    IupSetAttribute(chanceInput, "TIP", "0~100%；匹配包的乱序概率");
     IupSetCallback(inboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(inboundCheckbox, SYNCED_VALUE, (char*)&oodInbound);
     IupSetCallback(outboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
@@ -141,7 +143,7 @@ static short oodProcess(PacketNode *head, PacketNode *tail) {
 }
 
 Module oodModule = {
-    "Out of order",
+    "乱序",
     NAME,
     (short*)&oodEnabled,
     oodSetupUI,
@@ -149,5 +151,5 @@ Module oodModule = {
     oodCloseDown,
     oodProcess,
     // runtime fields
-    0, 0, NULL
+    0, 0, NULL, NULL, NULL
 };

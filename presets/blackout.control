@@ -1,0 +1,3 @@
+# 定时断流：100% 丢包，必须同时指定 duration-ms
+drop=on
+drop-chance=100

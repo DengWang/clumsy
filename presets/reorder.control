@@ -1,0 +1,5 @@
+# 乱序专项：100ms + 50% 乱序
+lag=on
+lag-time=100
+ood=on
+ood-chance=50

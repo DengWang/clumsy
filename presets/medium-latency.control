@@ -1,0 +1,3 @@
+# 中延迟：100ms
+lag=on
+lag-time=100

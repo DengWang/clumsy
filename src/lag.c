@@ -30,9 +30,9 @@ static INLINE_FUNCTION short isBufEmpty() {
 
 static Ihandle *lagSetupUI() {
     Ihandle *lagControlsBox = IupHbox(
-        inboundCheckbox = IupToggle("Inbound", NULL),
-        outboundCheckbox = IupToggle("Outbound", NULL),
-        IupLabel("Delay(ms):"),
+        inboundCheckbox = IupToggle("入站", NULL),
+        outboundCheckbox = IupToggle("出站", NULL),
+        IupLabel("延迟(ms):"),
         timeInput = IupText(NULL),
         NULL
         );
@@ -43,6 +43,8 @@ static Ihandle *lagSetupUI() {
     IupSetAttribute(timeInput, SYNCED_VALUE, (char*)&lagTime);
     IupSetAttribute(timeInput, INTEGER_MAX, LAG_MAX);
     IupSetAttribute(timeInput, INTEGER_MIN, LAG_MIN);
+    IupSetAttribute(timeInput, INPUT_HINT_KIND, "lag");
+    IupSetAttribute(timeInput, "TIP", "0~15000ms；回环双向 RTT 增量约为 2 × lag-time");
     IupSetCallback(inboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(inboundCheckbox, SYNCED_VALUE, (char*)&lagInbound);
     IupSetCallback(outboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
@@ -124,7 +126,7 @@ static short lagProcess(PacketNode *head, PacketNode *tail) {
 }
 
 Module lagModule = {
-    "Lag",
+    "延迟",
     NAME,
     (short*)&lagEnabled,
     lagSetupUI,
@@ -132,5 +134,5 @@ Module lagModule = {
     lagCloseDown,
     lagProcess,
     // runtime fields
-    0, 0, NULL
+    0, 0, NULL, NULL, NULL
 };

@@ -1,0 +1,3 @@
+# 轻延迟：50ms
+lag=on
+lag-time=50

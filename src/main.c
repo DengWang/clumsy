@@ -21,9 +21,10 @@ Module* modules[MODULE_CNT] = {
 volatile short sendState = SEND_STATUS_NONE;
 
 // global iup handlers
-static Ihandle *dialog, *topFrame, *bottomFrame; 
-static Ihandle *statusLabel;
+static Ihandle *dialog, *topFrame, *bottomFrame, *scenarioFrame;
+static Ihandle *statusLabel, *statusSummaryLabel, *counterSummaryLabel, *inputHintLabel;
 static Ihandle *filterText, *filterButton;
+static Ihandle *presetSelectList, *presetApplyButton, *presetTimedButton, *durationInput, *restoreButton;
 Ihandle *filterSelectList;
 // timer to update icons
 static Ihandle *stateIcon;
@@ -33,6 +34,7 @@ static Ihandle *timeout = NULL;
 static Ihandle *controlTimer;
 // 主线程维护的当前过滤状态，供控制请求的比对与 status 回写
 static short filteringActive = 0;
+static int showingControlError = 0;
 
 void showStatus(const char *line);
 static int uiOnDialogShow(Ihandle *ih, int state);
@@ -44,6 +46,15 @@ static int uiControlTimerCb(Ihandle *ih);
 static void stopFiltering(void);
 static int uiListSelectCb(Ihandle *ih, char *text, int item, int state);
 static int uiFilterTextCb(Ihandle *ih);
+static int uiPresetApplyCb(Ihandle *ih);
+static int uiPresetTimedCb(Ihandle *ih);
+static int uiPresetSelectCb(Ihandle *ih, char *text, int item, int state);
+static void uiShowPresetSnapshot(const ControlSnapshot *snapshot);
+static int uiDurationInputCb(Ihandle *ih);
+static void validateFilterInput(void);
+static void normalizeFilter(const char *input, char output[]);
+static void updateStatusSummary(void);
+static void applyPresetWithDuration(DWORD durationMs);
 static void uiSetupModule(Module *module, Ihandle *parent);
 
 // serializing config files using a stupid custom format
@@ -127,30 +138,32 @@ EAT_SPACE:  while (isspace(*current)) { ++current; }
 
 void init(int argc, char* argv[]) {
     UINT ix;
-    Ihandle *topVbox, *bottomVbox, *dialogVBox, *controlHbox;
+    Ihandle *topVbox, *bottomVbox, *dialogVBox, *controlHbox, *scenarioVbox;
     Ihandle *noneIcon, *doingIcon, *errorIcon;
     char* arg_value = NULL;
 
     // fill in config
     loadConfig();
 
-    // iup inits
+    // iup inits：旧版 Windows 驱动使用系统 ANSI，构建时把 UTF-8 源码转为 GBK
     IupOpen(&argc, &argv);
 
     // this is so easy to get wrong so it's pretty worth noting in the program
-    statusLabel = IupLabel("NOTICE: When capturing localhost (loopback) packets, you CAN'T include inbound criteria.\n"
-        "Filters like 'udp' need to be 'udp and outbound' to work. See readme for more info.");
+    statusLabel = IupLabel("提示：回环包只能使用 outbound 过滤，双向流量都呈现为 outbound。\n"
+        "过滤表达式需显式包含 loopback；running=yes 但接收计数不增长时，请检查协议、端口和方向。");
     IupSetAttribute(statusLabel, "EXPAND", "HORIZONTAL");
     IupSetAttribute(statusLabel, "PADDING", "8x8");
 
     topFrame = IupFrame(
         topVbox = IupVbox(
-            filterText = IupText(NULL),
+            filterText = IupMultiLine(NULL),
+            IupLabel("常用写法：outbound and loopback and udp and (udp.DstPort == 5056 or udp.SrcPort == 5056)\n"
+                "回环必须包含 outbound 和 loopback；多行内容会在启动前整理为单行。"),
             controlHbox = IupHbox(
                 stateIcon = IupLabel(NULL),
-                filterButton = IupButton("Start", NULL),
+                filterButton = IupButton("开始", NULL),
                 IupFill(),
-                IupLabel("Presets:  "),
+                IupLabel("过滤预设:  "),
                 filterSelectList = IupList(NULL),
                 NULL
             ),
@@ -170,9 +183,13 @@ void init(int argc, char* argv[]) {
         parameterized = 1;
     }
 
-    IupSetAttribute(topFrame, "TITLE", "Filtering");
+    IupSetAttribute(topFrame, "TITLE", "过滤目标");
     IupSetAttribute(topFrame, "EXPAND", "HORIZONTAL");
     IupSetAttribute(filterText, "EXPAND", "HORIZONTAL");
+    IupSetAttribute(filterText, "VISIBLELINES", "4");
+    IupSetAttribute(filterText, "WORDWRAP", "YES");
+    IupSetAttribute(filterText, INPUT_HINT_KIND, "filter");
+    IupSetAttribute(filterText, "TIP", "示例: outbound and loopback and udp and (udp.DstPort == 5056 or udp.SrcPort == 5056)");
     IupSetCallback(filterText, "VALUECHANGED_CB", (Icallback)uiFilterTextCb);
     IupSetAttribute(filterButton, "PADDING", "8x");
     IupSetCallback(filterButton, "ACTION", uiStartCb);
@@ -186,6 +203,7 @@ void init(int argc, char* argv[]) {
 
     // fill in options and setup callback
     IupSetAttribute(filterSelectList, "VISIBLECOLUMNS", "24");
+    IupSetAttribute(filterSelectList, "TIP", "选择过滤目标；只修改过滤表达式，不会自动开始注入");
     IupSetAttribute(filterSelectList, "DROPDOWN", "YES");
     for (ix = 0; ix < filtersSize; ++ix) {
         char ixBuf[4];
@@ -203,7 +221,7 @@ void init(int argc, char* argv[]) {
             NULL
         )
     );
-    IupSetAttribute(bottomFrame, "TITLE", "Functions");
+    IupSetAttribute(bottomFrame, "TITLE", "高级参数（直接生效）");
     IupSetAttribute(bottomVbox, "NCMARGIN", "4x4");
     IupSetAttribute(bottomVbox, "NCGAP", "4x2");
 
@@ -226,10 +244,59 @@ void init(int argc, char* argv[]) {
         uiSetupModule(*(modules+ix), bottomVbox);
     }
 
+    scenarioFrame = IupFrame(
+        scenarioVbox = IupVbox(
+            IupHbox(
+                presetSelectList = IupList(NULL),
+                presetApplyButton = IupButton("应用并启动", NULL),
+                IupLabel(" 时长(秒):"),
+                durationInput = IupText(NULL),
+                presetTimedButton = IupButton("定时应用", NULL),
+                restoreButton = IupButton("停止并恢复", NULL),
+                NULL
+            ),
+            statusSummaryLabel = IupLabel("已停止 | 自定义"),
+            counterSummaryLabel = IupLabel("接收 +0 | 丢包 +0 | 重发失败 +0"),
+            NULL
+        )
+    );
+    IupSetAttribute(scenarioFrame, "TITLE", "弱网场景");
+    IupSetAttribute(scenarioVbox, "NCMARGIN", "4x4");
+    IupSetAttribute(scenarioVbox, "NCGAP", "4x2");
+    IupSetAttribute(presetSelectList, "VISIBLECOLUMNS", "22");
+    IupSetAttribute(presetSelectList, "TIP", "选择弱网场景；只有点击应用按钮才会改变网络");
+    IupSetAttribute(presetSelectList, "DROPDOWN", "YES");
+    for (ix = 0; ix < controlPresetCount(); ++ix) {
+        char ixBuf[4];
+        sprintf(ixBuf, "%d", ix + 1);
+        IupStoreAttribute(presetSelectList, ixBuf, controlPresetName((int)ix));
+    }
+    IupSetAttribute(presetSelectList, "VALUE", "5");
+    IupSetCallback(presetSelectList, "ACTION", (Icallback)uiPresetSelectCb);
+    IupSetCallback(presetApplyButton, "ACTION", uiPresetApplyCb);
+    IupSetCallback(presetTimedButton, "ACTION", uiPresetTimedCb);
+    IupSetCallback(restoreButton, "ACTION", uiStopCb);
+    IupSetAttribute(presetApplyButton, "PADDING", "8x");
+    IupSetAttribute(presetTimedButton, "PADDING", "8x");
+    IupSetAttribute(restoreButton, "PADDING", "8x");
+    IupSetAttribute(durationInput, "VISIBLECOLUMNS", "4");
+    IupSetAttribute(durationInput, "VALUE", "10");
+    IupSetAttribute(durationInput, INPUT_HINT_KIND, "duration");
+    IupSetAttribute(durationInput, "TIP", "定时秒数，范围 1~86400；到期自动停滤");
+    IupSetCallback(durationInput, "VALUECHANGED_CB", uiDurationInputCb);
+    IupSetAttribute(statusSummaryLabel, "EXPAND", "HORIZONTAL");
+    IupSetAttribute(counterSummaryLabel, "EXPAND", "HORIZONTAL");
+
+    inputHintLabel = IupLabel("填写提示：选择过滤目标和场景，输入错误会显示在这里。");
+    IupSetAttribute(inputHintLabel, "EXPAND", "HORIZONTAL");
+    IupSetAttribute(inputHintLabel, "PADDING", "4x4");
+
     // dialog
     dialog = IupDialog(
         dialogVBox = IupVbox(
             topFrame,
+            inputHintLabel,
+            scenarioFrame,
             bottomFrame,
             statusLabel,
             NULL
@@ -270,6 +337,10 @@ void init(int argc, char* argv[]) {
     IupSetAttribute(controlTimer, "TIME", "250");
     IupSetCallback(controlTimer, "ACTION_CB", uiControlTimerCb);
     IupSetAttribute(controlTimer, "RUN", "YES");
+    validateFilterInput();
+    uiDurationInputCb(durationInput);
+    updateStatusSummary();
+    uiPresetSelectCb(presetSelectList, NULL, IupGetInt(presetSelectList, "VALUE"), 1);
 }
 
 void startup() {
@@ -299,7 +370,257 @@ void cleanup() {
 
 // ui logics
 void showStatus(const char *line) {
-    IupStoreAttribute(statusLabel, "TITLE", line); 
+    IupStoreAttribute(statusLabel, "TITLE", line);
+}
+
+void uiUpdateActionAvailability() {
+    int canApply = uiInputsValid();
+    if (filterButton) {
+        IupSetAttribute(filterButton, "ACTIVE", (canApply || filteringActive) ? "YES" : "NO");
+    }
+    if (presetApplyButton) IupSetAttribute(presetApplyButton, "ACTIVE", canApply ? "YES" : "NO");
+    if (presetTimedButton) IupSetAttribute(presetTimedButton, "ACTIVE", canApply ? "YES" : "NO");
+}
+
+void uiUpdateInputHint(Ihandle *ih) {
+    const char *kind, *valid;
+    char hint[MSG_BUFSIZE];
+    if (!inputHintLabel || !ih) return;
+    kind = IupGetAttribute(ih, INPUT_HINT_KIND);
+    valid = IupGetAttribute(ih, INPUT_VALID);
+    hint[0] = '\0';
+    if (valid && strcmp(valid, "NO") == 0) {
+        const char *error = IupGetAttribute(ih, INPUT_ERROR);
+        snprintf(hint, sizeof(hint), "输入错误：%s", error ? error : "请检查输入");
+        IupSetAttribute(inputHintLabel, "FGCOLOR", "208 70 72");
+    } else {
+        IupSetAttribute(inputHintLabel, "FGCOLOR", "96 96 96");
+        if (kind && strcmp(kind, "filter") == 0) {
+            const char *filter = IupGetAttribute(ih, "VALUE");
+            if (filter && strstr(filter, "127.") && !strstr(filter, "loopback")) {
+                strcpy(hint, "提示：当前包含回环地址，但缺少 loopback 字段，可能 running=yes 但零匹配");
+                IupSetAttribute(inputHintLabel, "FGCOLOR", "208 128 32");
+            } else if (filter && strstr(filter, "loopback") && strstr(filter, "inbound")) {
+                strcpy(hint, "提示：回环不能使用 inbound 过滤；双向流量都呈现为 outbound");
+                IupSetAttribute(inputHintLabel, "FGCOLOR", "208 128 32");
+            } else if (filter && strstr(filter, "loopback")) {
+                strcpy(hint, "过滤语法正确；回环只能 outbound，双向 RTT 增量约为 2 × lag-time");
+            } else {
+                strcpy(hint, "过滤语法正确；请确认协议、IP、端口和方向");
+            }
+        } else if (kind && strcmp(kind, "lag") == 0) {
+            int value = IupGetInt(ih, "VALUE");
+            snprintf(hint, sizeof(hint), "范围 0~15000ms；当前 %dms，回环双向 RTT 增量约 %dms", value, value * 2);
+        } else if (kind && strcmp(kind, "bandwidth") == 0) {
+            int value = IupGetInt(ih, "VALUE");
+            if (value == 0) {
+                strcpy(hint, "bandwidth-limit=0 表示匹配包全部丢弃，不是不限速");
+            } else {
+                snprintf(hint, sizeof(hint), "范围 0~99999 KB/s；当前约 %.2f Mb/s", value * 1024.0 * 8.0 / 1000000.0);
+            }
+        } else if (kind && strcmp(kind, "drop-chance") == 0) {
+            float value = IupGetFloat(ih, "VALUE");
+            if (value == 100.0f) strcpy(hint, "100% 丢包：匹配包将全部丢弃，请使用定时断流");
+            else snprintf(hint, sizeof(hint), "范围 0~100%%；当前丢包率 %.2f%%", value);
+        } else if (kind && strcmp(kind, "chance") == 0) {
+            snprintf(hint, sizeof(hint), "范围 0~100%%；当前 %.2f%%", IupGetFloat(ih, "VALUE"));
+        } else if (kind && strcmp(kind, "duplicate") == 0) {
+            int value = IupGetInt(ih, "VALUE");
+            snprintf(hint, sizeof(hint), "范围 2~50；当前为原包 + %d 个额外副本", value > 0 ? value - 1 : 0);
+        } else if (kind && strcmp(kind, "throttle-frame") == 0) {
+            snprintf(hint, sizeof(hint), "范围 0~1000ms；匹配包在 %dms 时间窗内聚束", IupGetInt(ih, "VALUE"));
+        } else if (kind && strcmp(kind, "duration") == 0) {
+            snprintf(hint, sizeof(hint), "范围 1~86400 秒；到期自动停滤，新配置会取消旧倒计时");
+        } else {
+            const char *text = IupGetAttribute(ih, INPUT_HINT);
+            if (text) snprintf(hint, sizeof(hint), "%s", text);
+            else strcpy(hint, "输入有效；应用前请核对当前场景与过滤目标");
+        }
+    }
+    IupStoreAttribute(inputHintLabel, "TITLE", hint);
+}
+
+static void validateFilterInput() {
+    const char *filter = IupGetAttribute(filterText, "VALUE");
+    const char *filterError = NULL;
+    UINT errorPos = 0;
+    char error[MSG_BUFSIZE];
+    char normalized[FILTER_BUFSIZE];
+    normalizeFilter(filter, normalized);
+    filter = normalized;
+    if (!filter || filter[0] == '\0') {
+        uiSetInputValidity(filterText, 0, "请输入过滤表达式；可参考下方示例或从右侧过滤预设选择");
+        return;
+    }
+    if (!WinDivertHelperCompileFilter(filter, WINDIVERT_LAYER_NETWORK, NULL, 0,
+        &filterError, &errorPos)) {
+        snprintf(error, sizeof(error), "过滤表达式位置 %u：%s",
+            (unsigned int)errorPos, filterError ? filterError : "syntax error");
+        uiSetInputValidity(filterText, 0, error);
+        return;
+    }
+    uiSetInputValidity(filterText, 1, NULL);
+}
+
+static void updateStatusSummary() {
+    char summary[MSG_BUFSIZE];
+    const char *error;
+    if (statusSummaryLabel) {
+        controlGetSummary(summary, sizeof(summary));
+        IupStoreAttribute(statusSummaryLabel, "TITLE", summary);
+    }
+    if (counterSummaryLabel) {
+        controlGetCounterSummary(summary, sizeof(summary));
+        IupStoreAttribute(counterSummaryLabel, "TITLE", summary);
+    }
+    if (!inputHintLabel) return;
+    if (!uiInputsValid()) {
+        showingControlError = 0;
+        return;
+    }
+    error = controlGetLastError();
+    if (error && error[0]) {
+        snprintf(summary, sizeof(summary), "控制配置错误：%s", error);
+        IupStoreAttribute(inputHintLabel, "TITLE", summary);
+        IupSetAttribute(inputHintLabel, "FGCOLOR", "208 70 72");
+        showingControlError = 1;
+    } else if (showingControlError) {
+        IupSetAttribute(inputHintLabel, "TITLE", "填写提示：输入内容已恢复有效，可以继续应用。");
+        IupSetAttribute(inputHintLabel, "FGCOLOR", "96 96 96");
+        showingControlError = 0;
+    }
+}
+
+static void uiShowPresetSnapshot(const ControlSnapshot *snapshot) {
+    int ix;
+    for (ix = 0; ix < MODULE_CNT; ++ix) {
+        Module *module = modules[ix];
+        Ihandle *controls = module->controlsHandle;
+        int enabled = 0, inbound = 1, outbound = 1;
+        int childIx, childCount;
+        const char *name = module->shortName;
+        if (strcmp(name, "lag") == 0) { enabled = snapshot->lagEnabled; inbound = snapshot->lagInbound; outbound = snapshot->lagOutbound; }
+        else if (strcmp(name, "drop") == 0) { enabled = snapshot->dropEnabled; inbound = snapshot->dropInbound; outbound = snapshot->dropOutbound; }
+        else if (strcmp(name, "throttle") == 0) { enabled = snapshot->throttleEnabled; inbound = snapshot->throttleInbound; outbound = snapshot->throttleOutbound; }
+        else if (strcmp(name, "duplicate") == 0) { enabled = snapshot->dupEnabled; inbound = snapshot->dupInbound; outbound = snapshot->dupOutbound; }
+        else if (strcmp(name, "ood") == 0) { enabled = snapshot->oodEnabled; inbound = snapshot->oodInbound; outbound = snapshot->oodOutbound; }
+        else if (strcmp(name, "tamper") == 0) { enabled = snapshot->tamperEnabled; inbound = snapshot->tamperInbound; outbound = snapshot->tamperOutbound; }
+        else if (strcmp(name, "reset") == 0) { enabled = snapshot->resetEnabled; inbound = snapshot->resetInbound; outbound = snapshot->resetOutbound; }
+        else if (strcmp(name, "bandwidth") == 0) { enabled = snapshot->bandwidthEnabled; inbound = snapshot->bandwidthInbound; outbound = snapshot->bandwidthOutbound; }
+        IupSetAttribute(module->toggleHandle, "VALUE", enabled ? "ON" : "OFF");
+        IupSetAttribute(controls, "ACTIVE", enabled ? "YES" : "NO");
+
+        childCount = IupGetChildCount(controls);
+        for (childIx = 0; childIx < childCount; ++childIx) {
+            Ihandle *child = IupGetChild(controls, childIx);
+            const char *title = IupGetAttribute(child, "TITLE");
+            const char *kind = IupGetAttribute(child, INPUT_HINT_KIND);
+            char valueBuf[64];
+            if (title && strcmp(title, "入站") == 0) {
+                IupSetAttribute(child, "VALUE", inbound ? "ON" : "OFF");
+                continue;
+            }
+            if (title && strcmp(title, "出站") == 0) {
+                IupSetAttribute(child, "VALUE", outbound ? "ON" : "OFF");
+                continue;
+            }
+            if (title && strcmp(title, "窗口丢包") == 0) {
+                IupSetAttribute(child, "VALUE", snapshot->throttleDropThrottled ? "ON" : "OFF");
+                continue;
+            }
+            if (title && strcmp(title, "重算校验和") == 0) {
+                IupSetAttribute(child, "VALUE", snapshot->tamperDoChecksum ? "ON" : "OFF");
+                continue;
+            }
+            if (!kind) continue;
+            valueBuf[0] = '\0';
+            if (strcmp(kind, "lag") == 0) sprintf(valueBuf, "%d", snapshot->lagTime);
+            else if (strcmp(kind, "drop-chance") == 0) sprintf(valueBuf, "%.2f", snapshot->dropChance / 100.0);
+            else if (strcmp(kind, "duplicate") == 0) sprintf(valueBuf, "%d", snapshot->dupCount);
+            else if (strcmp(kind, "bandwidth") == 0) sprintf(valueBuf, "%ld", (long)snapshot->bandwidthLimit);
+            else if (strcmp(kind, "throttle-frame") == 0) sprintf(valueBuf, "%d", snapshot->throttleFrame);
+            else if (strcmp(kind, "chance") == 0) {
+                short chance = 0;
+                if (strcmp(name, "throttle") == 0) chance = snapshot->throttleChance;
+                else if (strcmp(name, "duplicate") == 0) chance = snapshot->dupChance;
+                else if (strcmp(name, "ood") == 0) chance = snapshot->oodChance;
+                else if (strcmp(name, "tamper") == 0) chance = snapshot->tamperChance;
+                else if (strcmp(name, "reset") == 0) chance = snapshot->resetChance;
+                sprintf(valueBuf, "%.2f", chance / 100.0);
+            }
+            if (valueBuf[0]) {
+                IupStoreAttribute(child, "VALUE", valueBuf);
+                uiSetInputValidity(child, 1, NULL);
+            }
+        }
+    }
+    if (inputHintLabel) {
+        IupSetAttribute(inputHintLabel, "TITLE", "已载入预设参数；预览不会改变网络，点击应用并启动后生效。");
+        IupSetAttribute(inputHintLabel, "FGCOLOR", "96 96 96");
+    }
+    uiUpdateActionAvailability();
+}
+
+static int uiPresetSelectCb(Ihandle *ih, char *text, int item, int state) {
+    ControlSnapshot snapshot;
+    char error[MSG_BUFSIZE];
+    UNREFERENCED_PARAMETER(text);
+    if (state != 1) return IUP_DEFAULT;
+    if (controlLoadPreset(item - 1, &snapshot, error)) {
+        uiShowPresetSnapshot(&snapshot);
+    } else {
+        showStatus(error);
+    }
+    UNREFERENCED_PARAMETER(ih);
+    return IUP_DEFAULT;
+}
+
+static void applyPresetWithDuration(DWORD durationMs) {
+    int index;
+    char error[MSG_BUFSIZE];
+    ControlSnapshot snapshot;
+    if (!uiInputsValid()) {
+        showStatus("请先修正输入错误；当前运行配置未改变。");
+        return;
+    }
+    index = IupGetInt(presetSelectList, "VALUE") - 1;
+    if (controlApplyPreset(index, durationMs, error)) {
+        if (controlLoadPreset(index, &snapshot, error)) uiShowPresetSnapshot(&snapshot);
+        showStatus("预设已应用，并确认过滤正在运行。");
+    } else {
+        showStatus(error);
+    }
+    updateStatusSummary();
+}
+
+static int uiPresetApplyCb(Ihandle *ih) {
+    UNREFERENCED_PARAMETER(ih);
+    applyPresetWithDuration(0);
+    return IUP_DEFAULT;
+}
+
+static int uiPresetTimedCb(Ihandle *ih) {
+    int seconds;
+    UNREFERENCED_PARAMETER(ih);
+    if (!uiInputsValid()) {
+        showStatus("请先修正输入错误；当前运行配置未改变。");
+        return IUP_DEFAULT;
+    }
+    seconds = IupGetInt(durationInput, "VALUE");
+    applyPresetWithDuration((DWORD)(seconds * 1000));
+    return IUP_DEFAULT;
+}
+
+static int uiDurationInputCb(Ihandle *ih) {
+    const char *text = IupGetAttribute(ih, "VALUE");
+    char *end;
+    long value = strtol(text, &end, 10);
+    if (text[0] == '\0' || *end != '\0' || value < 1 || value > 86400) {
+        uiSetInputValidity(ih, 0, "定时需要 1~86400 的整数秒数");
+    } else {
+        uiSetInputValidity(ih, 1, NULL);
+    }
+    return IUP_DEFAULT;
 }
 
 // in fact only 32bit binary would run on 64 bit os
@@ -308,8 +629,8 @@ static BOOL check32RunningOn64(HWND hWnd) {
     BOOL is64ret;
     // consider IsWow64Process return value
     if (IsWow64Process(GetCurrentProcess(), &is64ret) && is64ret) {
-        MessageBox(hWnd, (LPCSTR)"You're running 32bit clumsy on 64bit Windows, which wouldn't work. Please use the 64bit clumsy version.",
-            (LPCSTR)"Aborting", MB_OK);
+        MessageBox(hWnd, (LPCSTR)"当前为 64 位 Windows，请使用 64 位 clumsy 版本。",
+            (LPCSTR)"无法运行", MB_OK);
         return TRUE;
     }
     return FALSE;
@@ -349,8 +670,8 @@ static int uiOnDialogShow(Ihandle *ih, int state) {
 
     exit = checkIsRunning();
     if (exit) {
-        MessageBox(hWnd, (LPCSTR)"Theres' already an instance of clumsy running.",
-            (LPCSTR)"Aborting", MB_OK);
+        MessageBox(hWnd, (LPCSTR)"已经有一个 clumsy 实例正在运行。",
+            (LPCSTR)"无法启动", MB_OK);
         return IUP_CLOSE;
     }
 
@@ -373,7 +694,23 @@ static int uiOnDialogShow(Ihandle *ih, int state) {
     return exit ? IUP_CLOSE : IUP_DEFAULT;
 }
 
+static void normalizeFilter(const char *input, char output[]) {
+    int ix = 0;
+    if (!input) {
+        output[0] = '\0';
+        return;
+    }
+    while (*input && ix < FILTER_BUFSIZE - 1) {
+        output[ix++] = (*input == '\r' || *input == '\n') ? ' ' : *input;
+        ++input;
+    }
+    output[ix] = '\0';
+}
+
 static BOOL startFiltering(const char *filter, char error[]) {
+    char normalized[FILTER_BUFSIZE];
+    normalizeFilter(filter, normalized);
+    filter = normalized;
     if (filteringActive) return TRUE;
     if (divertStart(filter, error) == 0) {
         showStatus(error);
@@ -381,9 +718,9 @@ static BOOL startFiltering(const char *filter, char error[]) {
         return FALSE;
     }
 
-    showStatus("Started filtering. Enable functionalities to take effect.");
+    showStatus("已开始过滤，模块参数已生效。");
     IupSetAttribute(filterText, "ACTIVE", "NO");
-    IupSetAttribute(filterButton, "TITLE", "Stop");
+    IupSetAttribute(filterButton, "TITLE", "停止");
     IupSetCallback(filterButton, "ACTION", uiStopCb);
     IupSetAttribute(timer, "RUN", "YES");
     filteringActive = 1;
@@ -403,7 +740,7 @@ static void stopFiltering(void) {
     divertStop();
 
     IupSetAttribute(filterText, "ACTIVE", "YES");
-    IupSetAttribute(filterButton, "TITLE", "Start");
+    IupSetAttribute(filterButton, "TITLE", "开始");
     IupSetAttribute(filterButton, "ACTIVE", "YES");
     IupSetCallback(filterButton, "ACTION", uiStartCb);
 
@@ -417,20 +754,27 @@ static void stopFiltering(void) {
     filteringActive = 0;
     controlRunning = 0;
     controlRunningFilter[0] = '\0';
+    controlCancelTimer();
     controlTouch();
 }
 
 static int uiStartCb(Ihandle *ih) {
     char error[MSG_BUFSIZE];
     UNREFERENCED_PARAMETER(ih);
+    if (!uiInputsValid()) {
+        showStatus("请先修正输入错误；当前运行配置未改变。");
+        return IUP_DEFAULT;
+    }
     startFiltering(IupGetAttribute(filterText, "VALUE"), error);
+    updateStatusSummary();
     return IUP_DEFAULT;
 }
 
 static int uiStopCb(Ihandle *ih) {
     UNREFERENCED_PARAMETER(ih);
     stopFiltering();
-    showStatus("Stopped. To begin again, edit criteria and click Start.");
+    showStatus("已停止并恢复网络。可修改过滤目标和场景后重新开始。");
+    updateStatusSummary();
     return IUP_DEFAULT;
 }
 
@@ -447,6 +791,7 @@ BOOL controlApplyFiltering(const char *filter, short filtering, char error[]) {
         }
     } else if (filteringActive) {
         stopFiltering();
+        showStatus("已停止并恢复网络。");
     }
     return TRUE;
 }
@@ -506,8 +851,10 @@ static int uiTimeoutCb(Ihandle *ih) {
 static int uiControlTimerCb(Ihandle *ih) {
     UNREFERENCED_PARAMETER(ih);
     controlPoll();
+    updateStatusSummary();
     if (controlExitRequested()) {
         stopFiltering();
+        updateStatusSummary();
         return IUP_CLOSE;
     }
     return IUP_DEFAULT;
@@ -518,15 +865,42 @@ static int uiListSelectCb(Ihandle *ih, char *text, int item, int state) {
     UNREFERENCED_PARAMETER(ih);
     if (state == 1) {
         IupSetAttribute(filterText, "VALUE", filters[item-1].filterValue);
+        validateFilterInput();
     }
     return IUP_DEFAULT;
 }
 
 static int uiFilterTextCb(Ihandle *ih)  {
     UNREFERENCED_PARAMETER(ih);
-    // unselect list
     IupSetAttribute(filterSelectList, "VALUE", "0");
+    validateFilterInput();
     return IUP_DEFAULT;
+}
+
+static const char* uiModuleTooltip(const Module *module) {
+    const char *name = module->shortName;
+    if (strcmp(name, "lag") == 0) return "延迟：匹配包缓冲指定毫秒后再放行；停止时会放行缓冲包";
+    if (strcmp(name, "drop") == 0) return "丢包：按概率丢弃匹配包；100% 表示全部丢弃";
+    if (strcmp(name, "throttle") == 0) return "聚束：按概率开启时间窗，将匹配包暂存后统一放行；也可配置为丢弃";
+    if (strcmp(name, "duplicate") == 0) return "重复包：按概率复制匹配包；总份数包含原包";
+    if (strcmp(name, "ood") == 0) return "乱序：按概率暂存或交换匹配包，使发送顺序与到达顺序不同";
+    if (strcmp(name, "tamper") == 0) return "篡改：按概率修改匹配包的载荷；可选择修改后重算校验和";
+    if (strcmp(name, "reset") == 0) return "TCP 重置：按概率为匹配 TCP 包设置 RST；也可只重置下一包";
+    if (strcmp(name, "bandwidth") == 0) return "限带宽：按滑动窗口计算速率，超限包直接丢弃；0 KB/s 表示全部丢弃";
+    return "启用或停用该网络处理模块";
+}
+
+static void uiApplyDirectionTooltips(Ihandle *controls) {
+    int ix, count = IupGetChildCount(controls);
+    for (ix = 0; ix < count; ++ix) {
+        Ihandle *child = IupGetChild(controls, ix);
+        const char *title = IupGetAttribute(child, "TITLE");
+        if (title && strcmp(title, "入站") == 0) {
+            IupSetAttribute(child, "TIP", "处理入站包；回环流量没有 inbound，请使用 outbound");
+        } else if (title && strcmp(title, "出站") == 0) {
+            IupSetAttribute(child, "TIP", "处理出站包；回环双向流量均呈现为 outbound");
+        }
+    }
 }
 
 static void uiSetupModule(Module *module, Ihandle *parent) {
@@ -547,6 +921,8 @@ static void uiSetupModule(Module *module, Ihandle *parent) {
     IupSetCallback(toggle, "ACTION", (Icallback)uiToggleControls);
     IupSetAttribute(toggle, CONTROLS_HANDLE, (char*)controls);
     IupSetAttribute(toggle, SYNCED_VALUE, (char*)module->enabledFlag);
+    IupSetAttribute(toggle, "TIP", uiModuleTooltip(module));
+    uiApplyDirectionTooltips(controls);
     IupSetAttribute(controls, "ACTIVE", "NO"); // startup as inactive
     IupSetAttribute(controls, "NCGAP", "4"); // startup as inactive
 
@@ -554,6 +930,8 @@ static void uiSetupModule(Module *module, Ihandle *parent) {
     IupSetAttribute(icon, "IMAGE", "none_icon");
     IupSetAttribute(icon, "PADDING", "4x");
     module->iconHandle = icon;
+    module->toggleHandle = toggle;
+    module->controlsHandle = controls;
 
     // parameterize toggle
     if (parameterized) {
@@ -564,8 +942,8 @@ static void uiSetupModule(Module *module, Ihandle *parent) {
 int main(int argc, char* argv[]) {
     LOG("Is Run As Admin: %d", IsRunAsAdmin());
     LOG("Is Elevated: %d", IsElevated());
+    controlStart(); // 先初始化控制与预设路径，再创建 GUI 预览
     init(argc, argv);
-    controlStart(); // 初始化控制文件路径并立即写入带 PID 的初始状态
     startup();
     cleanup();
     return 0;

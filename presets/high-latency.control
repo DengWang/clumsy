@@ -1,0 +1,3 @@
+# 高延迟：400ms
+lag=on
+lag-time=400

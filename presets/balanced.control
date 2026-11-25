@@ -1,0 +1,5 @@
+# 综合弱网：100ms + 2% 丢包
+lag=on
+lag-time=100
+drop=on
+drop-chance=2

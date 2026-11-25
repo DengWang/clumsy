@@ -18,6 +18,10 @@
 #define FIXED_MAX "__FIXED_MAX"
 #define FIXED_MIN "__FIXED_MIN"
 #define FIXED_EPSILON 0.01
+#define INPUT_VALID "__INPUT_VALID"
+#define INPUT_ERROR "__INPUT_ERROR"
+#define INPUT_HINT "__INPUT_HINT"
+#define INPUT_HINT_KIND "__INPUT_HINT_KIND"
 
 // workaround stupid vs2012 runtime check.
 // it would show even when seeing explicit "(short)(i);"
@@ -116,6 +120,10 @@ int uiSyncToggle(Ihandle *ih, int state);
 int uiSyncInteger(Ihandle *ih);
 int uiSyncFixed(Ihandle *ih);
 int uiSyncInt32(Ihandle *ih);
+void uiSetInputValidity(Ihandle *ih, int valid, const char *error);
+int uiInputsValid();
+void uiUpdateInputHint(Ihandle *ih);
+void uiUpdateActionAvailability();
 
 
 // module
@@ -136,6 +144,8 @@ typedef struct {
     short lastEnabled; // if it is enabled on last run
     short processTriggered; // whether this module has been triggered in last step 
     Ihandle *iconHandle; // store the icon to be updated
+    Ihandle *toggleHandle;
+    Ihandle *controlsHandle;
 } Module;
 
 extern Module lagModule;
@@ -171,6 +181,20 @@ extern volatile LONG bandwidthLimit;
 extern volatile LONG recvTotal, sendTotal, sendFailTotal;
 extern volatile LONG dropTotal, resetTotal, tamperTotal, dupTotal, bandwidthDropTotal;
 
+// 预设预览快照；只承载配置，不改变运行模块
+// 字段与现有 control.txt 模块键一一对应
+typedef struct {
+    short lagEnabled, lagInbound, lagOutbound, lagTime;
+    short dropEnabled, dropInbound, dropOutbound, dropChance;
+    short throttleEnabled, throttleInbound, throttleOutbound, throttleChance, throttleFrame, throttleDropThrottled;
+    short oodEnabled, oodInbound, oodOutbound, oodChance;
+    short dupEnabled, dupInbound, dupOutbound, dupChance, dupCount;
+    short tamperEnabled, tamperInbound, tamperOutbound, tamperChance, tamperDoChecksum;
+    short resetEnabled, resetInbound, resetOutbound, resetChance;
+    short bandwidthEnabled, bandwidthInbound, bandwidthOutbound;
+    LONG bandwidthLimit;
+} ControlSnapshot;
+
 // ---- 主线程控制通道 ----
 extern volatile short controlRunning;
 extern char controlRunningFilter[FILTER_BUFSIZE];
@@ -179,6 +203,15 @@ void controlPoll();
 void controlStop();
 void controlTouch();
 short controlExitRequested();
+int controlPresetCount();
+const char* controlPresetName(int index);
+BOOL controlApplyPreset(int index, DWORD durationMs, char error[]);
+BOOL controlLoadPreset(int index, ControlSnapshot *snapshot, char error[]);
+void controlCancelTimer();
+DWORD controlRemainingMs();
+void controlGetSummary(char *buf, int bufSize);
+void controlGetCounterSummary(char *buf, int bufSize);
+const char* controlGetLastError();
 BOOL controlApplyFiltering(const char *filter, short filtering, char error[]);
 
 

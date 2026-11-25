@@ -16,9 +16,9 @@ volatile LONG dropTotal = 0; // 累计丢包数，供 status.txt 对账
 
 static Ihandle* dropSetupUI() {
     Ihandle *dropControlsBox = IupHbox(
-        inboundCheckbox = IupToggle("Inbound", NULL),
-        outboundCheckbox = IupToggle("Outbound", NULL),
-        IupLabel("Chance(%):"),
+        inboundCheckbox = IupToggle("入站", NULL),
+        outboundCheckbox = IupToggle("出站", NULL),
+        IupLabel("概率(%):"),
         chanceInput = IupText(NULL),
         NULL
     );
@@ -27,6 +27,8 @@ static Ihandle* dropSetupUI() {
     IupSetAttribute(chanceInput, "VALUE", "10.0");
     IupSetCallback(chanceInput, "VALUECHANGED_CB", uiSyncChance);
     IupSetAttribute(chanceInput, SYNCED_VALUE, (char*)&dropChance);
+    IupSetAttribute(chanceInput, INPUT_HINT_KIND, "drop-chance");
+    IupSetAttribute(chanceInput, "TIP", "0~100%；100 表示匹配包全部丢弃");
     IupSetCallback(inboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
     IupSetAttribute(inboundCheckbox, SYNCED_VALUE, (char*)&dropInbound);
     IupSetCallback(outboundCheckbox, "ACTION", (Icallback)uiSyncToggle);
@@ -77,7 +79,7 @@ static short dropProcess(PacketNode *head, PacketNode* tail) {
 
 
 Module dropModule = {
-    "Drop",
+    "丢包",
     NAME,
     (short*)&dropEnabled,
     dropSetupUI,
@@ -85,5 +87,5 @@ Module dropModule = {
     dropCloseDown,
     dropProcess,
     // runtime fields
-    0, 0, NULL
+    0, 0, NULL, NULL, NULL
 };
