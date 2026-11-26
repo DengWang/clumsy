@@ -19,10 +19,13 @@ OUT="build/x64_${CONF}_${SIGN}"
 # -std=gnu99   老代码基，避免 gcc 16 默认 C23 的不兼容
 # -mwindows    GUI 子系统，启动时不额外创建控制台黑框；保留 main() 作为程序入口
 # -fexec-charset=GBK  旧版 IUP Windows 驱动使用系统 ANSI；源文件仍统一保存为 UTF-8
-# CLUMSY_NO_MANIFEST  关闭 rc 内嵌 manifest，避免与 MinGW 默认 manifest 合并失败（见 etc/clumsy.rc）
+# 内嵌 requireAdministrator manifest，让 Windows 在创建进程时直接请求提权
+# 从链接 specs 中精确移除 default-manifest.o，避免与应用内嵌清单冲突
 mkdir -p "$OUT" build/tmp
-"$WINDRES" -DNDEBUG -DX64 -DCLUMSY_NO_MANIFEST etc/clumsy.rc -O coff -o build/tmp/clumsy_res.o
-"$GCC" -std=gnu99 -O2 -mwindows -fexec-charset=GBK -o "$OUT/clumsy.exe" \
+"$WINDRES" -DNDEBUG -DX64 etc/clumsy.rc -O coff -o build/tmp/clumsy_res.o
+"$GCC" -dumpspecs > build/tmp/clumsy.spec
+sed -i 's/%{!shared:%:if-exists(default-manifest.o%s)}//g' build/tmp/clumsy.spec
+"$GCC" -std=gnu99 -O2 -mwindows -fexec-charset=GBK -specs=build/tmp/clumsy.spec -o "$OUT/clumsy.exe" \
     src/bandwidth.c src/control.c src/divert.c src/domain.c src/drop.c src/duplicate.c src/elevate.c \
     src/lag.c src/main.c src/mingw_shim.c src/ood.c src/packet.c src/reset.c \
     src/tamper.c src/throttle.c src/utils.c build/tmp/clumsy_res.o \

@@ -49,7 +49,7 @@ GUI 已汉化，提供场景下拉框、应用并启动、定时应用和独立�
 域名输入框支持解析 IPv4/IPv6、地址去重并生成双向过滤表达式；localhost 自动补 `outbound and loopback`。
 解析只替换编辑框，不自动启动。域名不支持协议、路径、参数或端口；最多处理 32 个不同地址，生成结果限制在 480 字节以内，超出时明确报错而不生成不完整过滤。CDN 或 DNS 轮询导致地址变化时需要重新解析。
 非法输入和控制文件错误会在过滤区正下方红色显示，修正并应用成功后恢复普通提示；错误配置不会改变当前运行状态。
-程序使用 Windows GUI 子系统，启动时不显示额外控制台窗口。
+程序使用 Windows GUI 子系统，启动时不显示额外控制台窗口；内嵌 `requireAdministrator` manifest，由 Windows 在创建进程时直接请求提权，避免普通权限窗口先闪现再重启。
 
 ## status.txt 回读
 
@@ -93,5 +93,6 @@ powershell -NoProfile -File $ctrl exit
 
 - 构建：`bash scripts/build-mingw.sh`（MinGW-w64 工具链，默认 `E:\Download\mingw64`，可用 `GCC`/`WINDRES` 覆盖；`SIGN=A/B/C`、`CONF=Release|Debug`）。
 - 源文件统一使用 UTF-8；构建参数 `-fexec-charset=GBK` 适配旧版 IUP 的系统 ANSI 界面，`-mwindows` 隐藏额外控制台。
+- 构建从链接 specs 精确移除 `default-manifest.o`，只保留应用内嵌的提权清单，避免 multiple non-default manifests。
 - 运行必须提权（WinDivert 驱动）；命令行参数化模式（如 `--filter ...`）要求进程已提权否则静默退出。
 - 产物目录需可写（control.txt/status.txt 就近读写）。
