@@ -23,7 +23,7 @@ volatile short sendState = SEND_STATUS_NONE;
 // global iup handlers
 static Ihandle *dialog, *topFrame, *bottomFrame, *scenarioFrame;
 static Ihandle *statusLabel, *statusSummaryLabel, *counterSummaryLabel, *inputHintLabel;
-static Ihandle *filterText, *filterButton;
+static Ihandle *filterText, *filterButton, *domainInput, *domainResolveButton;
 static Ihandle *presetSelectList, *presetApplyButton, *presetTimedButton, *durationInput, *restoreButton;
 Ihandle *filterSelectList;
 // timer to update icons
@@ -46,6 +46,8 @@ static int uiControlTimerCb(Ihandle *ih);
 static void stopFiltering(void);
 static int uiListSelectCb(Ihandle *ih, char *text, int item, int state);
 static int uiFilterTextCb(Ihandle *ih);
+static int uiDomainInputCb(Ihandle *ih);
+static int uiDomainResolveCb(Ihandle *ih);
 static int uiPresetApplyCb(Ihandle *ih);
 static int uiPresetTimedCb(Ihandle *ih);
 static int uiPresetSelectCb(Ihandle *ih, char *text, int item, int state);
@@ -159,6 +161,12 @@ void init(int argc, char* argv[]) {
             filterText = IupMultiLine(NULL),
             IupLabel("常用写法：outbound and loopback and udp and (udp.DstPort == 5056 or udp.SrcPort == 5056)\n"
                 "回环必须包含 outbound 和 loopback；多行内容会在启动前整理为单行。"),
+            IupHbox(
+                IupLabel("域名:"),
+                domainInput = IupText(NULL),
+                domainResolveButton = IupButton("解析并生成过滤", NULL),
+                NULL
+            ),
             controlHbox = IupHbox(
                 stateIcon = IupLabel(NULL),
                 filterButton = IupButton("开始", NULL),
@@ -191,6 +199,12 @@ void init(int argc, char* argv[]) {
     IupSetAttribute(filterText, INPUT_HINT_KIND, "filter");
     IupSetAttribute(filterText, "TIP", "示例: outbound and loopback and udp and (udp.DstPort == 5056 or udp.SrcPort == 5056)");
     IupSetCallback(filterText, "VALUECHANGED_CB", (Icallback)uiFilterTextCb);
+    IupSetAttribute(domainInput, "EXPAND", "HORIZONTAL");
+    IupSetAttribute(domainInput, INPUT_HINT_KIND, "domain");
+    IupSetAttribute(domainInput, "TIP", "输入 example.com 或 localhost，不要包含 http://、路径或端口");
+    IupSetCallback(domainInput, "VALUECHANGED_CB", uiDomainInputCb);
+    IupSetCallback(domainResolveButton, "ACTION", uiDomainResolveCb);
+    IupSetAttribute(domainResolveButton, "PADDING", "8x");
     IupSetAttribute(filterButton, "PADDING", "8x");
     IupSetCallback(filterButton, "ACTION", uiStartCb);
     IupSetAttribute(topVbox, "NCMARGIN", "4x4");
@@ -429,6 +443,8 @@ void uiUpdateInputHint(Ihandle *ih) {
             snprintf(hint, sizeof(hint), "范围 2~50；当前为原包 + %d 个额外副本", value > 0 ? value - 1 : 0);
         } else if (kind && strcmp(kind, "throttle-frame") == 0) {
             snprintf(hint, sizeof(hint), "范围 0~1000ms；匹配包在 %dms 时间窗内聚束", IupGetInt(ih, "VALUE"));
+        } else if (kind && strcmp(kind, "domain") == 0) {
+            snprintf(hint, sizeof(hint), "输入域名后点击解析并生成过滤；支持 IPv4/IPv6，localhost 会自动补回环条件");
         } else if (kind && strcmp(kind, "duration") == 0) {
             snprintf(hint, sizeof(hint), "范围 1~86400 秒；到期自动停滤，新配置会取消旧倒计时");
         } else {
@@ -438,6 +454,31 @@ void uiUpdateInputHint(Ihandle *ih) {
         }
     }
     IupStoreAttribute(inputHintLabel, "TITLE", hint);
+}
+
+static int uiDomainInputCb(Ihandle *ih) {
+    uiSetInputValidity(ih, 1, NULL);
+    return IUP_DEFAULT;
+}
+
+static int uiDomainResolveCb(Ihandle *ih) {
+    const char *domain = IupGetAttribute(domainInput, "VALUE");
+    char filter[FILTER_BUFSIZE];
+    char error[MSG_BUFSIZE];
+    char message[MSG_BUFSIZE];
+    int addressCount = 0;
+    UNREFERENCED_PARAMETER(ih);
+    if (!buildDomainFilter(domain, filter, sizeof(filter), &addressCount, error)) {
+        uiSetInputValidity(domainInput, 0, error);
+        showStatus(error);
+        return IUP_DEFAULT;
+    }
+    uiSetInputValidity(domainInput, 1, NULL);
+    IupStoreAttribute(filterText, "VALUE", filter);
+    validateFilterInput();
+    snprintf(message, sizeof(message), "已解析 %d 个地址并生成过滤表达式；尚未开始注入。", addressCount);
+    showStatus(message);
+    return IUP_DEFAULT;
 }
 
 static void validateFilterInput() {

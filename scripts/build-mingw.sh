@@ -23,7 +23,7 @@ OUT="build/x64_${CONF}_${SIGN}"
 mkdir -p "$OUT" build/tmp
 "$WINDRES" -DNDEBUG -DX64 -DCLUMSY_NO_MANIFEST etc/clumsy.rc -O coff -o build/tmp/clumsy_res.o
 "$GCC" -std=gnu99 -O2 -mwindows -fexec-charset=GBK -o "$OUT/clumsy.exe" \
-    src/bandwidth.c src/control.c src/divert.c src/drop.c src/duplicate.c src/elevate.c \
+    src/bandwidth.c src/control.c src/divert.c src/domain.c src/drop.c src/duplicate.c src/elevate.c \
     src/lag.c src/main.c src/mingw_shim.c src/ood.c src/packet.c src/reset.c \
     src/tamper.c src/throttle.c src/utils.c build/tmp/clumsy_res.o \
     -I"external/WinDivert-2.2.0-$SIGN/include" \

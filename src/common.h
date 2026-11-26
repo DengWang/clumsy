@@ -214,6 +214,10 @@ void controlGetCounterSummary(char *buf, int bufSize);
 const char* controlGetLastError();
 BOOL controlApplyFiltering(const char *filter, short filtering, char error[]);
 
+// 域名解析：生成双向 IP 过滤表达式，不自动启动注入
+BOOL buildDomainFilter(const char *domain, char *filter, int filterSize,
+    int *addressCount, char error[]);
+
 
 // Iup GUI
 void showStatus(const char* line);
