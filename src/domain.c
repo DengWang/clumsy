@@ -5,9 +5,9 @@
 #include <stdio.h>
 #include <string.h>
 #include "common.h"
+#include "filter_builder.h"
 
 #define DOMAIN_FILTER_MAX 480
-#define DOMAIN_MAX_ADDRESSES 32
 
 static void domainError(char *error, const char *fmt, ...) {
     va_list args;
@@ -29,18 +29,14 @@ static int appendText(char *buffer, int bufferSize, const char *fmt, ...) {
     return written >= 0 && used + written < bufferSize;
 }
 
-BOOL buildDomainFilter(const char *domain, char *filter, int filterSize,
-    int *addressCount, char error[]) {
+int resolveDomainAddresses(const char *domain, FilterAddress *output,
+    int outputMax, int *outputCount, char error[]) {
     struct addrinfo hints, *addresses = NULL, *current;
     WSADATA wsaData;
-    char host[DOMAIN_MAX_ADDRESSES][NI_MAXHOST];
-    int family[DOMAIN_MAX_ADDRESSES];
-    int count = 0, allLoopback = 1, ix, result = 0;
-    int rc;
+    int count = 0, ix, result = 0, rc;
     size_t pos;
-    if (!filter || filterSize <= 0 || !domain) return 0;
-    if (filterSize > DOMAIN_FILTER_MAX) filterSize = DOMAIN_FILTER_MAX;
-    filter[0] = '\0';
+    if (!output || outputMax <= 0 || !outputCount || !domain) return 0;
+    *outputCount = 0;
     if (!domain[0]) {
         domainError(error, "请输入域名，例如 example.com 或 localhost");
         return 0;
@@ -73,58 +69,75 @@ BOOL buildDomainFilter(const char *domain, char *filter, int filterSize,
     }
 
     for (current = addresses; current; current = current->ai_next) {
+        FilterAddress candidate;
         int status;
-        if (count >= DOMAIN_MAX_ADDRESSES) {
-            domainError(error, "解析结果超过 %d 个不同地址，请改用 IP 或缩小域名范围", DOMAIN_MAX_ADDRESSES);
-            goto done;
-        }
         if (current->ai_family != AF_INET && current->ai_family != AF_INET6) continue;
+        memset(&candidate, 0, sizeof(candidate));
         status = getnameinfo(current->ai_addr, (socklen_t)current->ai_addrlen,
-            host[count], NI_MAXHOST, NULL, 0, NI_NUMERICHOST);
+            candidate.host, sizeof(candidate.host), NULL, 0, NI_NUMERICHOST);
         if (status != 0) {
             domainError(error, "转换解析地址失败：%s", gai_strerrorA(status));
             goto done;
         }
         for (ix = 0; ix < count; ++ix) {
-            if (host[ix][0] && strcmp(host[ix], host[count]) == 0) break;
+            if (strcmp(output[ix].host, candidate.host) == 0) break;
         }
         if (ix < count) continue;
-        family[count] = current->ai_family;
+        if (count >= outputMax) {
+            domainError(error, "解析结果超过 %d 个不同地址，请改用 IP 或缩小域名范围", outputMax);
+            goto done;
+        }
+        candidate.family = current->ai_family;
         if (current->ai_family == AF_INET) {
             const struct sockaddr_in *addr = (const struct sockaddr_in*)current->ai_addr;
-            if ((ntohl(addr->sin_addr.s_addr) >> 24) != 127) allLoopback = 0;
+            candidate.loopback = (ntohl(addr->sin_addr.s_addr) >> 24) == 127;
         } else {
             const struct sockaddr_in6 *addr = (const struct sockaddr_in6*)current->ai_addr;
-            if (!IN6_IS_ADDR_LOOPBACK(&addr->sin6_addr)) allLoopback = 0;
+            candidate.loopback = IN6_IS_ADDR_LOOPBACK(&addr->sin6_addr) != 0;
         }
-        ++count;
+        output[count++] = candidate;
     }
     if (count == 0) {
         domainError(error, "域名 '%s' 没有可用的 IPv4/IPv6 地址", domain);
         goto done;
     }
-    if (allLoopback && !appendText(filter, filterSize, "outbound and loopback and ")) {
-        domainError(error, "生成的过滤表达式过长");
-        goto done;
-    }
-    for (ix = 0; ix < count; ++ix) {
-        const char *ipField = family[ix] == AF_INET ? "ip" : "ipv6";
-        if (ix > 0 && !appendText(filter, filterSize, " or ")) {
-            domainError(error, "生成的过滤表达式过长");
-            goto done;
-        }
-        if (!appendText(filter, filterSize, "(%s.DstAddr == %s or %s.SrcAddr == %s)",
-            ipField, host[ix], ipField, host[ix])) {
-            domainError(error, "解析地址过多，生成的过滤表达式超过 %d 字节；请改用 IP 或缩小范围", DOMAIN_FILTER_MAX);
-            goto done;
-        }
-    }
-    if (addressCount) *addressCount = count;
+    *outputCount = count;
     result = 1;
 
 done:
     freeaddrinfo(addresses);
     WSACleanup();
-    if (!result) filter[0] = '\0';
+    if (!result) *outputCount = 0;
     return result;
+}
+
+BOOL buildDomainFilter(const char *domain, char *filter, int filterSize,
+    int *addressCount, char error[]) {
+    FilterAddress addresses[FILTER_ADDRESS_MAX];
+    int count = 0, ix, allLoopback = 1;
+    if (!filter || filterSize <= 0) return 0;
+    if (filterSize > DOMAIN_FILTER_MAX) filterSize = DOMAIN_FILTER_MAX;
+    filter[0] = '\0';
+    if (!resolveDomainAddresses(domain, addresses, FILTER_ADDRESS_MAX, &count, error)) return 0;
+    for (ix = 0; ix < count; ++ix) {
+        if (!addresses[ix].loopback) allLoopback = 0;
+    }
+    if (allLoopback && !appendText(filter, filterSize, "outbound and loopback and ")) {
+        domainError(error, "生成的过滤表达式过长");
+        return 0;
+    }
+    for (ix = 0; ix < count; ++ix) {
+        const char *ipField = addresses[ix].family == AF_INET ? "ip" : "ipv6";
+        if (ix > 0 && !appendText(filter, filterSize, " or ")) {
+            domainError(error, "生成的过滤表达式过长");
+            return 0;
+        }
+        if (!appendText(filter, filterSize, "(%s.DstAddr == %s or %s.SrcAddr == %s)",
+            ipField, addresses[ix].host, ipField, addresses[ix].host)) {
+            domainError(error, "解析地址过多，生成的过滤表达式超过 %d 字节；请改用 IP 或缩小范围", DOMAIN_FILTER_MAX);
+            return 0;
+        }
+    }
+    if (addressCount) *addressCount = count;
+    return 1;
 }

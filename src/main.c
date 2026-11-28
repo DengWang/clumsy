@@ -5,6 +5,7 @@
 #include <Windows.h>
 #include "iup.h"
 #include "common.h"
+#include "filter_builder.h"
 
 // ! the order decides which module get processed first
 Module* modules[MODULE_CNT] = {
@@ -21,9 +22,14 @@ Module* modules[MODULE_CNT] = {
 volatile short sendState = SEND_STATUS_NONE;
 
 // global iup handlers
-static Ihandle *dialog, *topFrame, *bottomFrame, *scenarioFrame;
+static Ihandle *dialog, *topFrame, *bottomFrame, *scenarioFrame, *builderFrame;
+static Ihandle *builderUdpToggle, *builderTcpToggle, *builderDirectionList, *builderRuleOperatorList;
+static Ihandle *builderAddressInput, *builderAddressRoleList, *builderPortInput, *builderPortRoleList;
+static Ihandle *builderAddButton, *builderGenerateButton, *builderClearButton, *builderResolveButton, *builderDeleteButton;
+static Ihandle *builderRulesText;
+static FilterBuilderInput builderInput;
 static Ihandle *statusLabel, *statusSummaryLabel, *counterSummaryLabel, *inputHintLabel;
-static Ihandle *filterText, *filterButton, *domainInput, *domainResolveButton;
+static Ihandle *filterText, *filterButton;
 static Ihandle *presetSelectList, *presetApplyButton, *presetTimedButton, *durationInput, *restoreButton;
 Ihandle *filterSelectList;
 // timer to update icons
@@ -46,8 +52,16 @@ static int uiControlTimerCb(Ihandle *ih);
 static void stopFiltering(void);
 static int uiListSelectCb(Ihandle *ih, char *text, int item, int state);
 static int uiFilterTextCb(Ihandle *ih);
-static int uiDomainInputCb(Ihandle *ih);
-static int uiDomainResolveCb(Ihandle *ih);
+static int uiBuilderResolveCb(Ihandle *ih);
+static int uiBuilderAddRuleCb(Ihandle *ih);
+static int uiBuilderDeleteRuleCb(Ihandle *ih);
+static int uiBuilderGenerateCb(Ihandle *ih);
+static int uiBuilderClearCb(Ihandle *ih);
+static int uiBuilderInputCb(Ihandle *ih);
+static int uiBuilderRoleActionCb(Ihandle *ih, char *text, int item, int state);
+static int uiBuilderCombineActionCb(Ihandle *ih, char *text, int item, int state);
+static int uiBuilderProtocolActionCb(Ihandle *ih, int state);
+static void updateBuilderRulesText(void);
 static int uiPresetApplyCb(Ihandle *ih);
 static int uiPresetTimedCb(Ihandle *ih);
 static int uiPresetSelectCb(Ihandle *ih, char *text, int item, int state);
@@ -144,6 +158,9 @@ void init(int argc, char* argv[]) {
     Ihandle *noneIcon, *doingIcon, *errorIcon;
     char* arg_value = NULL;
 
+    memset(&builderInput, 0, sizeof(builderInput));
+    builderInput.direction = FILTER_DIRECTION_BOTH;
+
     // fill in config
     loadConfig();
 
@@ -161,12 +178,6 @@ void init(int argc, char* argv[]) {
             filterText = IupMultiLine(NULL),
             IupLabel("常用写法：outbound and loopback and udp and (udp.DstPort == 5056 or udp.SrcPort == 5056)\n"
                 "回环必须包含 outbound 和 loopback；多行内容会在启动前整理为单行。"),
-            IupHbox(
-                IupLabel("域名:"),
-                domainInput = IupText(NULL),
-                domainResolveButton = IupButton("解析并生成过滤", NULL),
-                NULL
-            ),
             controlHbox = IupHbox(
                 stateIcon = IupLabel(NULL),
                 filterButton = IupButton("开始", NULL),
@@ -199,12 +210,6 @@ void init(int argc, char* argv[]) {
     IupSetAttribute(filterText, INPUT_HINT_KIND, "filter");
     IupSetAttribute(filterText, "TIP", "示例: outbound and loopback and udp and (udp.DstPort == 5056 or udp.SrcPort == 5056)");
     IupSetCallback(filterText, "VALUECHANGED_CB", (Icallback)uiFilterTextCb);
-    IupSetAttribute(domainInput, "EXPAND", "HORIZONTAL");
-    IupSetAttribute(domainInput, INPUT_HINT_KIND, "domain");
-    IupSetAttribute(domainInput, "TIP", "输入 example.com 或 localhost，不要包含 http://、路径或端口");
-    IupSetCallback(domainInput, "VALUECHANGED_CB", uiDomainInputCb);
-    IupSetCallback(domainResolveButton, "ACTION", uiDomainResolveCb);
-    IupSetAttribute(domainResolveButton, "PADDING", "8x");
     IupSetAttribute(filterButton, "PADDING", "8x");
     IupSetCallback(filterButton, "ACTION", uiStartCb);
     IupSetAttribute(topVbox, "NCMARGIN", "4x4");
@@ -228,6 +233,86 @@ void init(int argc, char* argv[]) {
     IupSetCallback(filterSelectList, "ACTION", (Icallback)uiListSelectCb);
     // set filter text value since the callback won't take effect before main loop starts
     IupSetAttribute(filterText, "VALUE", filters[0].filterValue);
+
+    builderFrame = IupFrame(
+        IupVbox(
+            IupHbox(
+                IupLabel("协议:"),
+                builderUdpToggle = IupToggle("UDP", NULL),
+                builderTcpToggle = IupToggle("TCP", NULL),
+                IupLabel("方向:"),
+                builderDirectionList = IupList(NULL),
+                IupLabel("组合:"),
+                builderRuleOperatorList = IupList(NULL),
+                NULL
+            ),
+            IupHbox(
+                IupLabel("地址:"),
+                builderAddressInput = IupText(NULL),
+                builderAddressRoleList = IupList(NULL),
+                builderResolveButton = IupButton("解析并填入", NULL),
+                NULL
+            ),
+            IupHbox(
+                IupLabel("端口:"),
+                builderPortInput = IupText(NULL),
+                builderPortRoleList = IupList(NULL),
+                builderAddButton = IupButton("添加规则", NULL),
+                builderDeleteButton = IupButton("删除末条", NULL),
+                builderGenerateButton = IupButton("生成原始表达式", NULL),
+                builderClearButton = IupButton("清空", NULL),
+                NULL
+            ),
+            builderRulesText = IupMultiLine(NULL),
+            NULL
+        )
+    );
+    IupSetAttribute(builderFrame, "TITLE", "选项构建（仅生成原始表达式，不自动启动）");
+    IupSetAttribute(builderUdpToggle, "VALUE", "ON");
+    IupSetCallback(builderUdpToggle, "ACTION", (Icallback)uiBuilderProtocolActionCb);
+    IupSetCallback(builderTcpToggle, "ACTION", (Icallback)uiBuilderProtocolActionCb);
+    IupSetAttribute(builderDirectionList, "1", "双向");
+    IupSetAttribute(builderDirectionList, "2", "仅出站");
+    IupSetAttribute(builderDirectionList, "3", "仅入站");
+    IupSetAttribute(builderDirectionList, "VALUE", "1");
+    IupSetAttribute(builderDirectionList, "DROPDOWN", "YES");
+    IupSetAttribute(builderDirectionList, "VISIBLECOLUMNS", "12");
+    IupSetAttribute(builderRuleOperatorList, "1", "任一规则(OR)");
+    IupSetAttribute(builderRuleOperatorList, "2", "全部满足(AND)");
+    IupSetAttribute(builderRuleOperatorList, "VALUE", "1");
+    IupSetAttribute(builderRuleOperatorList, "DROPDOWN", "YES");
+    IupSetAttribute(builderRuleOperatorList, "VISIBLECOLUMNS", "16");
+    IupSetCallback(builderRuleOperatorList, "ACTION", (Icallback)uiBuilderCombineActionCb);
+    IupSetAttribute(builderAddressInput, "EXPAND", "HORIZONTAL");
+    IupSetAttribute(builderAddressInput, "VALUE", "localhost");
+    IupSetAttribute(builderAddressInput, "TIP", "IP 或域名，逗号/空格分隔；留空表示任意地址");
+    IupSetAttribute(builderAddressRoleList, "1", "双向地址");
+    IupSetAttribute(builderAddressRoleList, "2", "源地址");
+    IupSetAttribute(builderAddressRoleList, "3", "目的地址");
+    IupSetAttribute(builderAddressRoleList, "VALUE", "1");
+    IupSetAttribute(builderAddressRoleList, "DROPDOWN", "YES");
+    IupSetAttribute(builderAddressRoleList, "VISIBLECOLUMNS", "12");
+    IupSetCallback(builderAddressRoleList, "ACTION", (Icallback)uiBuilderRoleActionCb);
+    IupSetAttribute(builderPortInput, "VISIBLECOLUMNS", "10");
+    IupSetAttribute(builderPortInput, "VALUE", "5056");
+    IupSetAttribute(builderPortInput, "TIP", "单端口、逗号列表或范围，如 80,443、8000-9000");
+    IupSetAttribute(builderPortRoleList, "1", "双向端口");
+    IupSetAttribute(builderPortRoleList, "2", "源端口");
+    IupSetAttribute(builderPortRoleList, "3", "目的端口");
+    IupSetAttribute(builderPortRoleList, "VALUE", "1");
+    IupSetAttribute(builderPortRoleList, "DROPDOWN", "YES");
+    IupSetAttribute(builderPortRoleList, "VISIBLECOLUMNS", "12");
+    IupSetCallback(builderPortRoleList, "ACTION", (Icallback)uiBuilderRoleActionCb);
+    IupSetAttribute(builderRulesText, "VISIBLELINES", "3");
+    IupSetAttribute(builderRulesText, "READONLY", "YES");
+    IupSetAttribute(builderRulesText, "EXPAND", "HORIZONTAL");
+    IupSetCallback(builderResolveButton, "ACTION", uiBuilderResolveCb);
+    IupSetCallback(builderAddressInput, "VALUECHANGED_CB", uiBuilderInputCb);
+    IupSetCallback(builderPortInput, "VALUECHANGED_CB", uiBuilderInputCb);
+    IupSetCallback(builderAddButton, "ACTION", uiBuilderAddRuleCb);
+    IupSetCallback(builderDeleteButton, "ACTION", uiBuilderDeleteRuleCb);
+    IupSetCallback(builderGenerateButton, "ACTION", uiBuilderGenerateCb);
+    IupSetCallback(builderClearButton, "ACTION", uiBuilderClearCb);
 
     // functionalities frame 
     bottomFrame = IupFrame(
@@ -309,6 +394,7 @@ void init(int argc, char* argv[]) {
     dialog = IupDialog(
         dialogVBox = IupVbox(
             topFrame,
+            builderFrame,
             inputHintLabel,
             scenarioFrame,
             bottomFrame,
@@ -355,6 +441,7 @@ void init(int argc, char* argv[]) {
     uiDurationInputCb(durationInput);
     updateStatusSummary();
     uiPresetSelectCb(presetSelectList, NULL, IupGetInt(presetSelectList, "VALUE"), 1);
+    uiBuilderAddRuleCb(NULL);
 }
 
 void startup() {
@@ -456,27 +543,227 @@ void uiUpdateInputHint(Ihandle *ih) {
     IupStoreAttribute(inputHintLabel, "TITLE", hint);
 }
 
-static int uiDomainInputCb(Ihandle *ih) {
-    uiSetInputValidity(ih, 1, NULL);
+static int builderRoleFromList(Ihandle *list) {
+    int value = IupGetInt(list, "VALUE");
+    if (value == 1) return FILTER_ROLE_BOTH;
+    if (value == 2) return FILTER_ROLE_SOURCE;
+    return FILTER_ROLE_DESTINATION;
+}
+
+static void showBuilderError(const char *error) {
+    if (inputHintLabel) {
+        IupSetAttribute(inputHintLabel, "TITLE", error);
+        IupSetAttribute(inputHintLabel, "FGCOLOR", "208 70 72");
+    }
+    showStatus(error);
+}
+
+static const char* builderRoleText(int role) {
+    if (role == FILTER_ROLE_SOURCE) return "源";
+    if (role == FILTER_ROLE_DESTINATION) return "目的";
+    return "双向";
+}
+
+static void updateBuilderRulesText() {
+    char summary[4096];
+    int ix;
+    if (!builderRulesText) return;
+    snprintf(summary, sizeof(summary), "组合: %s\n",
+        builderInput.ruleOperator == FILTER_COMBINE_AND ? "AND" : "OR");
+    if (builderInput.ruleCount == 0) {
+        IupStoreAttribute(builderRulesText, "VALUE", "尚未添加规则");
+        return;
+    }
+    for (ix = 0; ix < builderInput.ruleCount; ++ix) {
+        const FilterRule *rule = &builderInput.rules[ix];
+        char line[640];
+        const char *protocol = rule->protocols == FILTER_PROTOCOL_UDP ? "UDP"
+            : rule->protocols == FILTER_PROTOCOL_TCP ? "TCP"
+            : rule->protocols == (FILTER_PROTOCOL_UDP | FILTER_PROTOCOL_TCP) ? "UDP+TCP" : "任意协议";
+        snprintf(line, sizeof(line), "%d. %s | %s地址:%s | %s端口:%s\n", ix + 1, protocol,
+            builderRoleText(rule->addressRole), rule->addresses[0] ? rule->addresses : "不限制",
+            builderRoleText(rule->portRole), rule->ports[0] ? rule->ports : "不限制");
+        if (strlen(summary) + strlen(line) < sizeof(summary)) strcat(summary, line);
+    }
+    IupStoreAttribute(builderRulesText, "VALUE", summary);
+}
+
+static int uiBuilderRoleActionCb(Ihandle *ih, char *text, int item, int state) {
+    if (state != 1 || builderInput.ruleCount <= 0) return IUP_DEFAULT;
+    if (ih == builderAddressRoleList) {
+        builderInput.rules[builderInput.ruleCount - 1].addressRole = builderRoleFromList(builderAddressRoleList);
+    } else if (ih == builderPortRoleList) {
+        builderInput.rules[builderInput.ruleCount - 1].portRole = builderRoleFromList(builderPortRoleList);
+    }
+    updateBuilderRulesText();
+    if (inputHintLabel) {
+        IupSetAttribute(inputHintLabel, "TITLE", "已更新最后一条规则的地址或端口角色；生成时使用新选择");
+        IupSetAttribute(inputHintLabel, "FGCOLOR", "96 96 96");
+    }
+    UNREFERENCED_PARAMETER(text);
+    UNREFERENCED_PARAMETER(item);
     return IUP_DEFAULT;
 }
 
-static int uiDomainResolveCb(Ihandle *ih) {
-    const char *domain = IupGetAttribute(domainInput, "VALUE");
-    char filter[FILTER_BUFSIZE];
-    char error[MSG_BUFSIZE];
-    char message[MSG_BUFSIZE];
-    int addressCount = 0;
+static int uiBuilderProtocolActionCb(Ihandle *ih, int state) {
     UNREFERENCED_PARAMETER(ih);
-    if (!buildDomainFilter(domain, filter, sizeof(filter), &addressCount, error)) {
-        uiSetInputValidity(domainInput, 0, error);
+    UNREFERENCED_PARAMETER(state);
+    if (builderInput.ruleCount > 0) {
+        FilterRule *rule = &builderInput.rules[builderInput.ruleCount - 1];
+        rule->protocols = 0;
+        if (IupGetInt(builderUdpToggle, "VALUE")) rule->protocols |= FILTER_PROTOCOL_UDP;
+        if (IupGetInt(builderTcpToggle, "VALUE")) rule->protocols |= FILTER_PROTOCOL_TCP;
+        updateBuilderRulesText();
+    }
+    return IUP_DEFAULT;
+}
+
+static int uiBuilderCombineActionCb(Ihandle *ih, char *text, int item, int state) {
+    if (state == 1) {
+        builderInput.ruleOperator = item - 1;
+        updateBuilderRulesText();
+        if (inputHintLabel) {
+            IupSetAttribute(inputHintLabel, "TITLE", builderInput.ruleOperator == FILTER_COMBINE_AND
+                ? "AND 要求同一数据包同时满足全部规则；协议互斥时可能零匹配"
+                : "OR 表示匹配任意一条规则即可");
+            IupSetAttribute(inputHintLabel, "FGCOLOR", "96 96 96");
+        }
+    }
+    UNREFERENCED_PARAMETER(ih);
+    UNREFERENCED_PARAMETER(text);
+    return IUP_DEFAULT;
+}
+
+static int uiBuilderAddRuleCb(Ihandle *ih) {
+    FilterRule *rule;
+    if (builderInput.ruleCount >= FILTER_RULE_MAX) {
+        showBuilderError("最多添加 8 条规则，请先生成或清空");
+        return IUP_DEFAULT;
+    }
+    rule = &builderInput.rules[builderInput.ruleCount];
+    memset(rule, 0, sizeof(*rule));
+    if (IupGetInt(builderUdpToggle, "VALUE")) rule->protocols |= FILTER_PROTOCOL_UDP;
+    if (IupGetInt(builderTcpToggle, "VALUE")) rule->protocols |= FILTER_PROTOCOL_TCP;
+    rule->addressRole = builderRoleFromList(builderAddressRoleList);
+    rule->portRole = builderRoleFromList(builderPortRoleList);
+    strncpy(rule->addresses, IupGetAttribute(builderAddressInput, "VALUE"), sizeof(rule->addresses) - 1);
+    strncpy(rule->ports, IupGetAttribute(builderPortInput, "VALUE"), sizeof(rule->ports) - 1);
+    if (rule->addresses[0] == '\0' && rule->ports[0] == '\0') {
+        showBuilderError("地址和端口都不填写时不生成规则；请至少填写一项");
+        return IUP_DEFAULT;
+    }
+    ++builderInput.ruleCount;
+    updateBuilderRulesText();
+    if (inputHintLabel) {
+        IupSetAttribute(inputHintLabel, "TITLE", "规则已添加；点击生成原始表达式后才会替换过滤内容");
+        IupSetAttribute(inputHintLabel, "FGCOLOR", "96 96 96");
+    }
+    UNREFERENCED_PARAMETER(ih);
+    return IUP_DEFAULT;
+}
+
+static int uiBuilderDeleteRuleCb(Ihandle *ih) {
+    if (builderInput.ruleCount <= 0) {
+        showBuilderError("没有可删除的规则");
+        return IUP_DEFAULT;
+    }
+    --builderInput.ruleCount;
+    memset(&builderInput.rules[builderInput.ruleCount], 0, sizeof(builderInput.rules[0]));
+    updateBuilderRulesText();
+    if (inputHintLabel) {
+        IupSetAttribute(inputHintLabel, "TITLE", "已删除最后一条规则；原始表达式保持不变");
+        IupSetAttribute(inputHintLabel, "FGCOLOR", "96 96 96");
+    }
+    UNREFERENCED_PARAMETER(ih);
+    return IUP_DEFAULT;
+}
+
+static int uiBuilderGenerateCb(Ihandle *ih) {
+    char filter[FILTER_BUFSIZE], error[MSG_BUFSIZE];
+    builderInput.direction = IupGetInt(builderDirectionList, "VALUE") - 1;
+    builderInput.ruleOperator = IupGetInt(builderRuleOperatorList, "VALUE") - 1;
+    if (!buildFilterExpression(&builderInput, filter, sizeof(filter), error)) {
+        showBuilderError(error);
+        return IUP_DEFAULT;
+    }
+    IupStoreAttribute(filterText, "VALUE", filter);
+    validateFilterInput();
+    if (builderInput.ruleOperator == FILTER_COMBINE_AND && builderInput.ruleCount > 1) {
+        int commonProtocols = FILTER_PROTOCOL_UDP | FILTER_PROTOCOL_TCP;
+        int ix;
+        for (ix = 0; ix < builderInput.ruleCount; ++ix) {
+            if (builderInput.rules[ix].protocols) commonProtocols &= builderInput.rules[ix].protocols;
+        }
+        if (commonProtocols == 0) {
+            showStatus("表达式已生成，但规则协议互斥，AND 组合可能零匹配；尚未开始注入。");
+            return IUP_DEFAULT;
+        }
+    }
+    showStatus("已生成原始表达式；尚未开始注入，请检查后点击开始或应用。");
+    UNREFERENCED_PARAMETER(ih);
+    return IUP_DEFAULT;
+}
+
+static int uiBuilderClearCb(Ihandle *ih) {
+    builderInput.ruleCount = 0;
+    updateBuilderRulesText();
+    if (inputHintLabel) {
+        IupSetAttribute(inputHintLabel, "TITLE", "已清空规则；原始表达式保持不变");
+        IupSetAttribute(inputHintLabel, "FGCOLOR", "96 96 96");
+    }
+    UNREFERENCED_PARAMETER(ih);
+    return IUP_DEFAULT;
+}
+
+static int uiBuilderInputCb(Ihandle *ih) {
+    uiSetInputValidity(ih, 1, NULL);
+    if (builderInput.ruleCount > 0) {
+        FilterRule *rule = &builderInput.rules[builderInput.ruleCount - 1];
+        if (ih == builderAddressInput) {
+            strncpy(rule->addresses, IupGetAttribute(builderAddressInput, "VALUE"), sizeof(rule->addresses) - 1);
+        } else if (ih == builderPortInput) {
+            strncpy(rule->ports, IupGetAttribute(builderPortInput, "VALUE"), sizeof(rule->ports) - 1);
+        }
+        updateBuilderRulesText();
+    }
+    if (inputHintLabel) {
+        IupSetAttribute(inputHintLabel, "TITLE", "地址可填 IP/域名；端口支持单值、列表和范围，生成时才会替换原始表达式");
+        IupSetAttribute(inputHintLabel, "FGCOLOR", "96 96 96");
+    }
+    UNREFERENCED_PARAMETER(ih);
+    return IUP_DEFAULT;
+}
+
+static int uiBuilderResolveCb(Ihandle *ih) {
+    const char *domain = IupGetAttribute(builderAddressInput, "VALUE");
+    FilterAddress addresses[FILTER_ADDRESS_MAX];
+    char hosts[FILTER_ADDRESS_TEXT_MAX] = "";
+    char error[MSG_BUFSIZE], message[MSG_BUFSIZE];
+    int count = 0, ix;
+    UNREFERENCED_PARAMETER(ih);
+    if (!resolveDomainAddresses(domain, addresses, FILTER_ADDRESS_MAX, &count, error)) {
+        uiSetInputValidity(builderAddressInput, 0, error);
         showStatus(error);
         return IUP_DEFAULT;
     }
-    uiSetInputValidity(domainInput, 1, NULL);
-    IupStoreAttribute(filterText, "VALUE", filter);
-    validateFilterInput();
-    snprintf(message, sizeof(message), "已解析 %d 个地址并生成过滤表达式；尚未开始注入。", addressCount);
+    for (ix = 0; ix < count; ++ix) {
+        size_t needed = strlen(hosts) + strlen(addresses[ix].host) + (ix > 0 ? 2 : 1);
+        if (needed >= sizeof(hosts)) {
+            uiSetInputValidity(builderAddressInput, 0, "解析地址过多，无法完整填入地址框");
+            showStatus("解析地址过多，无法完整填入地址框");
+            return IUP_DEFAULT;
+        }
+        if (ix > 0) strcat(hosts, ",");
+        strcat(hosts, addresses[ix].host);
+    }
+    uiSetInputValidity(builderAddressInput, 1, NULL);
+    IupStoreAttribute(builderAddressInput, "VALUE", hosts);
+    if (builderInput.ruleCount > 0) {
+        strncpy(builderInput.rules[builderInput.ruleCount - 1].addresses, hosts,
+            sizeof(builderInput.rules[builderInput.ruleCount - 1].addresses) - 1);
+        updateBuilderRulesText();
+    }
+    snprintf(message, sizeof(message), "已解析 %d 个地址并填入地址框；请继续生成原始表达式。", count);
     showStatus(message);
     return IUP_DEFAULT;
 }

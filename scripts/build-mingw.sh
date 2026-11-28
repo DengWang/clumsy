@@ -27,6 +27,7 @@ mkdir -p "$OUT" build/tmp
 sed -i 's/%{!shared:%:if-exists(default-manifest.o%s)}//g' build/tmp/clumsy.spec
 "$GCC" -std=gnu99 -O2 -mwindows -fexec-charset=GBK -specs=build/tmp/clumsy.spec -o "$OUT/clumsy.exe" \
     src/bandwidth.c src/control.c src/divert.c src/domain.c src/drop.c src/duplicate.c src/elevate.c \
+    src/filter_builder.c \
     src/lag.c src/main.c src/mingw_shim.c src/ood.c src/packet.c src/reset.c \
     src/tamper.c src/throttle.c src/utils.c build/tmp/clumsy_res.o \
     -I"external/WinDivert-2.2.0-$SIGN/include" \
