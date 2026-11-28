@@ -2,6 +2,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <process.h>
+#include <stdint.h>
 #include <Windows.h>
 #include "iup.h"
 #include "common.h"
@@ -67,14 +69,15 @@ static int uiPresetTimedCb(Ihandle *ih);
 static int uiPresetSelectCb(Ihandle *ih, char *text, int item, int state);
 static void uiShowPresetSnapshot(const ControlSnapshot *snapshot);
 static int uiDurationInputCb(Ihandle *ih);
+static void pollBuilderJob(void);
 static void validateFilterInput(void);
-static void normalizeFilter(const char *input, char output[]);
+static BOOL normalizeFilter(const char *input, char output[]);
 static void updateStatusSummary(void);
 static void applyPresetWithDuration(DWORD durationMs);
 static void uiSetupModule(Module *module, Ihandle *parent);
 
 // serializing config files using a stupid custom format
-#define CONFIG_FILE "config.txt"
+#define CONFIG_FILE L"config.txt"
 #define CONFIG_MAX_RECORDS 64
 #define CONFIG_BUF_SIZE 4096
 typedef struct {
@@ -88,16 +91,8 @@ BOOL parameterized = 0; // parameterized flag, means reading args from command l
 
 // loading up filters and fill in
 void loadConfig() {
-    char path[MSG_BUFSIZE];
-    char *p;
-    FILE *f;
-    GetModuleFileName(NULL, path, MSG_BUFSIZE);
-    LOG("Executable path: %s", path);
-    p = strrchr(path, '\\');
-    if (p == NULL) p = strrchr(path, '/'); // holy shit
-    strcpy(p+1, CONFIG_FILE);
-    LOG("Config path: %s", path);
-    f = fopen(path, "r");
+    wchar_t path[MAX_PATH];
+    FILE *f = appSidecarPath(CONFIG_FILE, path, MAX_PATH) ? _wfopen(path, L"r") : NULL;
     if (f) {
         size_t len;
         char *current, *last;
@@ -114,7 +109,7 @@ void loadConfig() {
         last = current = configBuf;
         do {
             // eat up empty lines
-EAT_SPACE:  while (isspace(*current)) { ++current; }
+EAT_SPACE:  while (isspace((unsigned char)*current)) { ++current; }
             if (*current == '#') {
                 current = strchr(current, '\n');
                 if (!current) break;
@@ -129,7 +124,7 @@ EAT_SPACE:  while (isspace(*current)) { ++current; }
             *current = '\0';
             filters[filtersSize].filterName = last;
             current += 1;
-            while (isspace(*current)) { ++current; } // eat potential space after :
+            while (isspace((unsigned char)*current)) { ++current; } // eat potential space after :
             last = current;
             current = strchr(last, '\n');
             if (!current) break;
@@ -138,7 +133,8 @@ EAT_SPACE:  while (isspace(*current)) { ++current; }
             if (*(current-1) == '\r') *(current-1) = 0;
             last = current = current + 1;
             ++filtersSize;
-        } while (last && last - configBuf < CONFIG_BUF_SIZE);
+        } while (filtersSize < CONFIG_MAX_RECORDS && last - configBuf < CONFIG_BUF_SIZE);
+        fclose(f);
         LOG("Loaded %u records.", filtersSize);
     }
 
@@ -550,9 +546,24 @@ static int builderRoleFromList(Ihandle *list) {
     return FILTER_ROLE_DESTINATION;
 }
 
+enum { BUILDER_GENERATE, BUILDER_RESOLVE };
+static struct {
+    HANDLE thread;
+    FilterBuilderInput input;
+    char domain[FILTER_ADDRESS_TEXT_MAX];
+    char result[FILTER_BUFSIZE], error[FILTER_BUILDER_ERROR_SIZE];
+    char *rawBefore;
+    int operation, ok, count;
+} builderJob;
+
+static int builderFieldsFit(void) {
+    return strlen(IupGetAttribute(builderAddressInput, "VALUE")) < FILTER_ADDRESS_TEXT_MAX &&
+        strlen(IupGetAttribute(builderPortInput, "VALUE")) < FILTER_PORT_TEXT_MAX;
+}
+
 static void showBuilderError(const char *error) {
     if (inputHintLabel) {
-        IupSetAttribute(inputHintLabel, "TITLE", error);
+        IupStoreAttribute(inputHintLabel, "TITLE", error);
         IupSetAttribute(inputHintLabel, "FGCOLOR", "208 70 72");
     }
     showStatus(error);
@@ -640,6 +651,10 @@ static int uiBuilderAddRuleCb(Ihandle *ih) {
         showBuilderError("最多添加 8 条规则，请先生成或清空");
         return IUP_DEFAULT;
     }
+    if (!builderFieldsFit()) {
+        showBuilderError("地址或端口输入过长，未添加规则");
+        return IUP_DEFAULT;
+    }
     rule = &builderInput.rules[builderInput.ruleCount];
     memset(rule, 0, sizeof(*rule));
     if (IupGetInt(builderUdpToggle, "VALUE")) rule->protocols |= FILTER_PROTOCOL_UDP;
@@ -678,29 +693,113 @@ static int uiBuilderDeleteRuleCb(Ihandle *ih) {
     return IUP_DEFAULT;
 }
 
-static int uiBuilderGenerateCb(Ihandle *ih) {
-    char filter[FILTER_BUFSIZE], error[MSG_BUFSIZE];
+static unsigned __stdcall runBuilderJob(void *unused) {
+    UNREFERENCED_PARAMETER(unused);
+    if (builderJob.operation == BUILDER_GENERATE) {
+        builderJob.ok = buildFilterExpression(&builderJob.input, builderJob.result,
+            sizeof(builderJob.result), builderJob.error);
+    } else {
+        FilterAddress addresses[FILTER_ADDRESS_MAX];
+        size_t used = 0;
+        int ix;
+        if (!resolveDomainAddresses(builderJob.domain, addresses, FILTER_ADDRESS_MAX,
+                &builderJob.count, builderJob.error)) return 0;
+        for (ix = 0; ix < builderJob.count; ++ix) {
+            size_t n = strlen(addresses[ix].host);
+            if (n + (ix > 0) >= FILTER_ADDRESS_TEXT_MAX - used) {
+                snprintf(builderJob.error, sizeof(builderJob.error), "解析地址过多，无法完整填入地址框");
+                return 0;
+            }
+            if (ix) builderJob.result[used++] = ',';
+            memcpy(builderJob.result + used, addresses[ix].host, n + 1);
+            used += n;
+        }
+        builderJob.ok = 1;
+    }
+    return 0;
+}
+
+static void startBuilderJob(int operation) {
+    if (operation == BUILDER_GENERATE && filteringActive) {
+        showStatus("请先停止过滤，再生成和替换原始表达式。");
+        return;
+    }
+    if (builderJob.thread) {
+        showStatus("上一个解析或生成请求尚未完成。");
+        return;
+    }
+    if (!builderFieldsFit()) {
+        showBuilderError("地址或端口输入过长，原始表达式保持不变");
+        return;
+    }
+    memset(&builderJob, 0, sizeof(builderJob));
     builderInput.direction = IupGetInt(builderDirectionList, "VALUE") - 1;
     builderInput.ruleOperator = IupGetInt(builderRuleOperatorList, "VALUE") - 1;
-    if (!buildFilterExpression(&builderInput, filter, sizeof(filter), error)) {
-        showBuilderError(error);
-        return IUP_DEFAULT;
-    }
-    IupStoreAttribute(filterText, "VALUE", filter);
-    validateFilterInput();
-    if (builderInput.ruleOperator == FILTER_COMBINE_AND && builderInput.ruleCount > 1) {
-        int commonProtocols = FILTER_PROTOCOL_UDP | FILTER_PROTOCOL_TCP;
-        int ix;
-        for (ix = 0; ix < builderInput.ruleCount; ++ix) {
-            if (builderInput.rules[ix].protocols) commonProtocols &= builderInput.rules[ix].protocols;
-        }
-        if (commonProtocols == 0) {
-            showStatus("表达式已生成，但规则协议互斥，AND 组合可能零匹配；尚未开始注入。");
-            return IUP_DEFAULT;
+    builderJob.input = builderInput;
+    builderJob.operation = operation;
+    strcpy(builderJob.domain, IupGetAttribute(builderAddressInput, "VALUE"));
+    if (operation == BUILDER_GENERATE) {
+        builderJob.rawBefore = _strdup(IupGetAttribute(filterText, "VALUE"));
+        if (!builderJob.rawBefore) {
+            showBuilderError("内存不足，原始表达式保持不变");
+            return;
         }
     }
-    showStatus("已生成原始表达式；尚未开始注入，请检查后点击开始或应用。");
+    builderJob.thread = (HANDLE)_beginthreadex(NULL, 0, runBuilderJob, NULL, 0, NULL);
+    if (!builderJob.thread) {
+        free(builderJob.rawBefore);
+        builderJob.rawBefore = NULL;
+        showBuilderError("无法启动后台解析任务，原始表达式保持不变");
+        return;
+    }
+    showStatus("正在后台解析或生成，仍可停止过滤。");
+}
+
+static void pollBuilderJob(void) {
+    const char *compileError = NULL;
+    UINT position = 0;
+    int stale;
+    if (!builderJob.thread || WaitForSingleObject(builderJob.thread, 0) != WAIT_OBJECT_0) return;
+    CloseHandle(builderJob.thread);
+    builderJob.thread = NULL;
+    builderInput.direction = IupGetInt(builderDirectionList, "VALUE") - 1;
+    builderInput.ruleOperator = IupGetInt(builderRuleOperatorList, "VALUE") - 1;
+    stale = memcmp(&builderJob.input, &builderInput, sizeof(builderInput)) != 0
+        || !builderFieldsFit()
+        || strcmp(builderJob.domain, IupGetAttribute(builderAddressInput, "VALUE")) != 0
+        || (builderJob.rawBefore && (filteringActive ||
+            strcmp(builderJob.rawBefore, IupGetAttribute(filterText, "VALUE")) != 0));
+    free(builderJob.rawBefore);
+    builderJob.rawBefore = NULL;
+    if (stale) {
+        showStatus("输入或运行状态已变化，已丢弃上一次解析或生成结果。");
+    } else if (!builderJob.ok) {
+        showBuilderError(builderJob.error[0] ? builderJob.error : "解析或生成失败");
+    } else if (builderJob.operation == BUILDER_RESOLVE) {
+        IupStoreAttribute(builderAddressInput, "VALUE", builderJob.result);
+        uiBuilderInputCb(builderAddressInput);
+        showStatus("已解析并填入地址；请继续生成原始表达式。");
+    } else if (!WinDivertHelperCompileFilter(builderJob.result, WINDIVERT_LAYER_NETWORK,
+            NULL, 0, &compileError, &position)) {
+        snprintf(builderJob.error, sizeof(builderJob.error), "表达式位置 %u：%s；保留原始表达式",
+            (unsigned int)position, compileError ? compileError : "过滤语法错误");
+        showBuilderError(builderJob.error);
+    } else {
+        int ix, commonProtocols = FILTER_PROTOCOL_UDP | FILTER_PROTOCOL_TCP;
+        IupStoreAttribute(filterText, "VALUE", builderJob.result);
+        validateFilterInput();
+        for (ix = 0; ix < builderJob.input.ruleCount; ++ix) {
+            if (builderJob.input.rules[ix].protocols) commonProtocols &= builderJob.input.rules[ix].protocols;
+        }
+        showStatus(builderJob.input.ruleOperator == FILTER_COMBINE_AND && !commonProtocols
+            ? "表达式已生成，但规则协议互斥，AND 组合可能零匹配；尚未开始注入。"
+            : "已生成原始表达式；尚未开始注入，请检查后点击开始或应用。");
+    }
+}
+
+static int uiBuilderGenerateCb(Ihandle *ih) {
     UNREFERENCED_PARAMETER(ih);
+    startBuilderJob(BUILDER_GENERATE);
     return IUP_DEFAULT;
 }
 
@@ -716,14 +815,14 @@ static int uiBuilderClearCb(Ihandle *ih) {
 }
 
 static int uiBuilderInputCb(Ihandle *ih) {
-    uiSetInputValidity(ih, 1, NULL);
+    if (!builderFieldsFit()) {
+        showBuilderError("地址或端口输入过长，未更新规则");
+        return IUP_DEFAULT;
+    }
     if (builderInput.ruleCount > 0) {
         FilterRule *rule = &builderInput.rules[builderInput.ruleCount - 1];
-        if (ih == builderAddressInput) {
-            strncpy(rule->addresses, IupGetAttribute(builderAddressInput, "VALUE"), sizeof(rule->addresses) - 1);
-        } else if (ih == builderPortInput) {
-            strncpy(rule->ports, IupGetAttribute(builderPortInput, "VALUE"), sizeof(rule->ports) - 1);
-        }
+        strncpy(rule->addresses, IupGetAttribute(builderAddressInput, "VALUE"), sizeof(rule->addresses) - 1);
+        strncpy(rule->ports, IupGetAttribute(builderPortInput, "VALUE"), sizeof(rule->ports) - 1);
         updateBuilderRulesText();
     }
     if (inputHintLabel) {
@@ -735,36 +834,8 @@ static int uiBuilderInputCb(Ihandle *ih) {
 }
 
 static int uiBuilderResolveCb(Ihandle *ih) {
-    const char *domain = IupGetAttribute(builderAddressInput, "VALUE");
-    FilterAddress addresses[FILTER_ADDRESS_MAX];
-    char hosts[FILTER_ADDRESS_TEXT_MAX] = "";
-    char error[MSG_BUFSIZE], message[MSG_BUFSIZE];
-    int count = 0, ix;
     UNREFERENCED_PARAMETER(ih);
-    if (!resolveDomainAddresses(domain, addresses, FILTER_ADDRESS_MAX, &count, error)) {
-        uiSetInputValidity(builderAddressInput, 0, error);
-        showStatus(error);
-        return IUP_DEFAULT;
-    }
-    for (ix = 0; ix < count; ++ix) {
-        size_t needed = strlen(hosts) + strlen(addresses[ix].host) + (ix > 0 ? 2 : 1);
-        if (needed >= sizeof(hosts)) {
-            uiSetInputValidity(builderAddressInput, 0, "解析地址过多，无法完整填入地址框");
-            showStatus("解析地址过多，无法完整填入地址框");
-            return IUP_DEFAULT;
-        }
-        if (ix > 0) strcat(hosts, ",");
-        strcat(hosts, addresses[ix].host);
-    }
-    uiSetInputValidity(builderAddressInput, 1, NULL);
-    IupStoreAttribute(builderAddressInput, "VALUE", hosts);
-    if (builderInput.ruleCount > 0) {
-        strncpy(builderInput.rules[builderInput.ruleCount - 1].addresses, hosts,
-            sizeof(builderInput.rules[builderInput.ruleCount - 1].addresses) - 1);
-        updateBuilderRulesText();
-    }
-    snprintf(message, sizeof(message), "已解析 %d 个地址并填入地址框；请继续生成原始表达式。", count);
-    showStatus(message);
+    startBuilderJob(BUILDER_RESOLVE);
     return IUP_DEFAULT;
 }
 
@@ -774,7 +845,10 @@ static void validateFilterInput() {
     UINT errorPos = 0;
     char error[MSG_BUFSIZE];
     char normalized[FILTER_BUFSIZE];
-    normalizeFilter(filter, normalized);
+    if (!normalizeFilter(filter, normalized)) {
+        uiSetInputValidity(filterText, 0, "过滤表达式过长，未应用");
+        return;
+    }
     filter = normalized;
     if (!filter || filter[0] == '\0') {
         uiSetInputValidity(filterText, 0, "请输入过滤表达式；可参考下方示例或从右侧过滤预设选择");
@@ -996,13 +1070,6 @@ static int uiOnDialogShow(Ihandle *ih, int state) {
     SendMessage(hWnd, WM_SETICON, ICON_BIG, (LPARAM)icon);
     SendMessage(hWnd, WM_SETICON, ICON_SMALL, (LPARAM)icon);
 
-    exit = checkIsRunning();
-    if (exit) {
-        MessageBox(hWnd, (LPCSTR)"已经有一个 clumsy 实例正在运行。",
-            (LPCSTR)"无法启动", MB_OK);
-        return IUP_CLOSE;
-    }
-
 #ifdef _WIN32
     exit = check32RunningOn64(hWnd);
     if (exit) {
@@ -1022,25 +1089,29 @@ static int uiOnDialogShow(Ihandle *ih, int state) {
     return exit ? IUP_CLOSE : IUP_DEFAULT;
 }
 
-static void normalizeFilter(const char *input, char output[]) {
+static BOOL normalizeFilter(const char *input, char output[]) {
     int ix = 0;
-    if (!input) {
-        output[0] = '\0';
-        return;
-    }
-    while (*input && ix < FILTER_BUFSIZE - 1) {
-        output[ix++] = (*input == '\r' || *input == '\n') ? ' ' : *input;
-        ++input;
+    if (input) {
+        while (*input && ix < FILTER_BUFSIZE - 1) {
+            output[ix++] = (*input == '\r' || *input == '\n') ? ' ' : *input;
+            ++input;
+        }
     }
     output[ix] = '\0';
+    return !input || !*input;
 }
 
-static BOOL startFiltering(const char *filter, char error[]) {
+static BOOL startFiltering(const char *filter, const ControlSnapshot *snapshot,
+    BOOL timed, DWORD *deadline, BOOL relative, char error[]) {
     char normalized[FILTER_BUFSIZE];
-    normalizeFilter(filter, normalized);
+    if (!normalizeFilter(filter, normalized) || !normalized[0]) {
+        snprintf(error, MSG_BUFSIZE, "过滤表达式为空或过长，未应用");
+        showStatus(error);
+        return FALSE;
+    }
     filter = normalized;
     if (filteringActive) return TRUE;
-    if (divertStart(filter, error) == 0) {
+    if (divertStart(filter, snapshot, timed, deadline, relative, error) == 0) {
         showStatus(error);
         controlTouch();
         return FALSE;
@@ -1064,7 +1135,6 @@ static void stopFiltering(void) {
     if (!filteringActive) return;
 
     IupSetAttribute(filterButton, "ACTIVE", "NO");
-    IupFlush();
     divertStop();
 
     IupSetAttribute(filterText, "ACTIVE", "YES");
@@ -1093,7 +1163,7 @@ static int uiStartCb(Ihandle *ih) {
         showStatus("请先修正输入错误；当前运行配置未改变。");
         return IUP_DEFAULT;
     }
-    startFiltering(IupGetAttribute(filterText, "VALUE"), error);
+    startFiltering(IupGetAttribute(filterText, "VALUE"), NULL, FALSE, NULL, FALSE, error);
     updateStatusSummary();
     return IUP_DEFAULT;
 }
@@ -1106,22 +1176,59 @@ static int uiStopCb(Ihandle *ih) {
     return IUP_DEFAULT;
 }
 
-BOOL controlApplyFiltering(const char *filter, short filtering, char error[]) {
-    if (filter) {
-        IupStoreAttribute(filterText, "VALUE", filter);
-    }
-    if (filtering) {
-        if (filteringActive && filter && strcmp(controlRunningFilter, filter) != 0) {
+BOOL controlApplyFiltering(const char *filter, short filtering, const ControlSnapshot *snapshot,
+    BOOL timed, DWORD *deadline, char error[]) {
+    char target[FILTER_BUFSIZE], prior[FILTER_BUFSIZE], restoreError[MSG_BUFSIZE];
+    DWORD priorDeadline = 0;
+    BOOL priorTimed, wasRunning = filteringActive;
+    if (!filtering) {
+        if (filteringActive) {
             stopFiltering();
+            showStatus("已停止并恢复网络。");
         }
-        if (!filteringActive) {
-            return startFiltering(IupGetAttribute(filterText, "VALUE"), error);
+        controlPublishSnapshot(snapshot);
+        if (filter) {
+            IupStoreAttribute(filterText, "VALUE", filter);
+            validateFilterInput();
         }
-    } else if (filteringActive) {
-        stopFiltering();
-        showStatus("已停止并恢复网络。");
+        return TRUE;
     }
-    return TRUE;
+    if (!normalizeFilter(filter ? filter : (wasRunning ? controlRunningFilter
+            : IupGetAttribute(filterText, "VALUE")), target) || !target[0]) {
+        snprintf(error, MSG_BUFSIZE, "过滤表达式为空或过长，未应用");
+        return FALSE;
+    }
+    if (wasRunning && strcmp(controlRunningFilter, target) == 0) {
+        if (!divertUpdateConfig(snapshot, timed, deadline)) {
+            snprintf(error, MSG_BUFSIZE, "当前过滤正在停止，配置未应用");
+            return FALSE;
+        }
+        return TRUE;
+    }
+    priorTimed = controlGetDeadline(&priorDeadline);
+    if (wasRunning) {
+        strcpy(prior, controlRunningFilter);
+        stopFiltering();
+    }
+    if (startFiltering(target, snapshot, timed, deadline, TRUE, error)) {
+        IupStoreAttribute(filterText, "VALUE", target);
+        validateFilterInput();
+        return TRUE;
+    }
+    /* No new snapshot was published. Restore the old filter with its old
+       deadline, unless that scene has already expired. */
+    if (wasRunning && (!priorTimed || (LONG)(GetTickCount() - priorDeadline) < 0)) {
+        if (startFiltering(prior, NULL, priorTimed, &priorDeadline, FALSE, restoreError)) {
+            IupStoreAttribute(filterText, "VALUE", prior);
+            validateFilterInput();
+            if (priorTimed) controlRestoreDeadline(priorDeadline);
+        } else {
+            size_t used = strlen(error);
+            snprintf(error + used, MSG_BUFSIZE - used, "；旧过滤恢复失败，当前已停滤");
+        }
+    }
+    showStatus(error);
+    return FALSE;
 }
 
 static int uiToggleControls(Ihandle *ih, int state) {
@@ -1179,6 +1286,7 @@ static int uiTimeoutCb(Ihandle *ih) {
 static int uiControlTimerCb(Ihandle *ih) {
     UNREFERENCED_PARAMETER(ih);
     controlPoll();
+    pollBuilderJob();
     updateStatusSummary();
     if (controlExitRequested()) {
         stopFiltering();
@@ -1270,9 +1378,18 @@ static void uiSetupModule(Module *module, Ihandle *parent) {
 int main(int argc, char* argv[]) {
     LOG("Is Run As Admin: %d", IsRunAsAdmin());
     LOG("Is Elevated: %d", IsElevated());
-    controlStart(); // 先初始化控制与预设路径，再创建 GUI 预览
+    if (checkIsRunning()) {
+        MessageBoxA(NULL, "已经有一个 clumsy 实例正在运行，或无法取得单实例锁。", "无法启动", MB_OK);
+        return 1;
+    }
+    if (!controlStart()) {
+        MessageBoxA(NULL, "无法读取或构建控制文件路径；请检查安装目录。", "无法启动", MB_OK);
+        return 1;
+    }
     init(argc, argv);
     startup();
     cleanup();
+    if (builderJob.thread) CloseHandle(builderJob.thread);
+    free(builderJob.rawBefore);
     return 0;
 }

@@ -11,7 +11,7 @@ Leveraging the awesome [WinDivert](http://reqrypt.org/windivert.html), clumsy st
 * Your application keeps running, while clumsy can start and stop anytime.
 * Interactive control how bad the network can be, with enough visual feedback to tell you what's going on.
 
-See [this page](http://jagt.github.io/clumsy) for more info and build instructions.
+See the [upstream site](https://jagt.github.io/clumsy/) for background. This fork's supported Windows build is `bash scripts/build-mingw.sh`; see [CONTROL.md](CONTROL.md#构建与运行) for requirements and runtime files. Zig and GENie are legacy build paths and are not part of this fork's release validation.
 
 
 ## Details
@@ -24,3 +24,7 @@ Simulate network latency, delay, packet loss with clumsy on Windows 7/8/10:
 ## License
 
 MIT
+
+## Tests
+
+Run `bash tests/run-filter-builder.sh` for the portable expression-generator checks. This suite uses a fixed resolver and does not exercise the Windows UI, timer, or driver.

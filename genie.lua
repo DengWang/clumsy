@@ -145,6 +145,7 @@ solution('clumsy')
                         "robocopy " .. divert_lib .." " .. subdir .. '  *.dll *.sys >> robolog.txt',
                         "robocopy " .. iup_lib .. " "  .. subdir .. ' iup.dll >> robolog.txt',
                         "robocopy " .. ROOT .. "/etc/ "   .. subdir .. ' config.txt >> robolog.txt',
+                        'robocopy "' .. ROOT .. '/presets" "' .. subdir .. '/presets" *.control >> robolog.txt',
                         "exit /B 0"
                     })
                 elseif platform == MINGW_ACTION then 
@@ -152,6 +153,8 @@ solution('clumsy')
                         -- robocopy returns non 0 will fail make
                         'cp ' .. divert_lib .. "WinDivert* " .. subdir,
                         'cp ' .. ROOT .. "/etc/config.txt " .. subdir,
+                        'mkdir -p "' .. subdir .. '/presets"',
+                        'cp "' .. ROOT .. '/presets/"*.control "' .. subdir .. '/presets/"',
                     })
                 end
         end

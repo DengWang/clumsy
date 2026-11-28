@@ -4,29 +4,15 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
-#include "common.h"
 #include "filter_builder.h"
-
-#define DOMAIN_FILTER_MAX 480
 
 static void domainError(char *error, const char *fmt, ...) {
     va_list args;
     if (!error) return;
     va_start(args, fmt);
-    vsnprintf(error, MSG_BUFSIZE, fmt, args);
+    vsnprintf(error, FILTER_BUILDER_ERROR_SIZE, fmt, args);
     va_end(args);
-    error[MSG_BUFSIZE - 1] = '\0';
-}
-
-static int appendText(char *buffer, int bufferSize, const char *fmt, ...) {
-    int used = (int)strlen(buffer);
-    int written;
-    va_list args;
-    if (used >= bufferSize) return 0;
-    va_start(args, fmt);
-    written = vsnprintf(buffer + used, (size_t)(bufferSize - used), fmt, args);
-    va_end(args);
-    return written >= 0 && used + written < bufferSize;
+    error[FILTER_BUILDER_ERROR_SIZE - 1] = '\0';
 }
 
 int resolveDomainAddresses(const char *domain, FilterAddress *output,
@@ -87,7 +73,7 @@ int resolveDomainAddresses(const char *domain, FilterAddress *output,
             domainError(error, "解析结果超过 %d 个不同地址，请改用 IP 或缩小域名范围", outputMax);
             goto done;
         }
-        candidate.family = current->ai_family;
+        candidate.family = current->ai_family == AF_INET ? FILTER_IPV4 : FILTER_IPV6;
         if (current->ai_family == AF_INET) {
             const struct sockaddr_in *addr = (const struct sockaddr_in*)current->ai_addr;
             candidate.loopback = (ntohl(addr->sin_addr.s_addr) >> 24) == 127;
@@ -109,35 +95,4 @@ done:
     WSACleanup();
     if (!result) *outputCount = 0;
     return result;
-}
-
-BOOL buildDomainFilter(const char *domain, char *filter, int filterSize,
-    int *addressCount, char error[]) {
-    FilterAddress addresses[FILTER_ADDRESS_MAX];
-    int count = 0, ix, allLoopback = 1;
-    if (!filter || filterSize <= 0) return 0;
-    if (filterSize > DOMAIN_FILTER_MAX) filterSize = DOMAIN_FILTER_MAX;
-    filter[0] = '\0';
-    if (!resolveDomainAddresses(domain, addresses, FILTER_ADDRESS_MAX, &count, error)) return 0;
-    for (ix = 0; ix < count; ++ix) {
-        if (!addresses[ix].loopback) allLoopback = 0;
-    }
-    if (allLoopback && !appendText(filter, filterSize, "outbound and loopback and ")) {
-        domainError(error, "生成的过滤表达式过长");
-        return 0;
-    }
-    for (ix = 0; ix < count; ++ix) {
-        const char *ipField = addresses[ix].family == AF_INET ? "ip" : "ipv6";
-        if (ix > 0 && !appendText(filter, filterSize, " or ")) {
-            domainError(error, "生成的过滤表达式过长");
-            return 0;
-        }
-        if (!appendText(filter, filterSize, "(%s.DstAddr == %s or %s.SrcAddr == %s)",
-            ipField, addresses[ix].host, ipField, addresses[ix].host)) {
-            domainError(error, "解析地址过多，生成的过滤表达式超过 %d 字节；请改用 IP 或缩小范围", DOMAIN_FILTER_MAX);
-            return 0;
-        }
-    }
-    if (addressCount) *addressCount = count;
-    return 1;
 }

@@ -6,14 +6,15 @@
 #include <string.h>
 #include <ctype.h>
 #include <stdarg.h>
+#include <wchar.h>
 #include <errno.h>
 #include <Windows.h>
 #include "common.h"
 
-#define CONTROL_FILE "control.txt"
-#define STATUS_FILE "status.txt"
-#define STATUS_TMP_FILE "status.txt.tmp"
-#define PRESET_DIR "presets"
+#define CONTROL_FILE L"control.txt"
+#define STATUS_FILE L"status.txt"
+#define STATUS_TMP_FILE L"status.txt.tmp"
+#define PRESET_DIR L"presets"
 #define STATUS_WRITE_MS 1000
 #define CONTROL_LINE_SIZE 512
 #define CONTROL_MAX_FILE_SIZE 65536
@@ -49,7 +50,7 @@ static const PresetDefinition presetDefinitions[] = {
 volatile short controlRunning = 0;
 char controlRunningFilter[FILTER_BUFSIZE] = "";
 
-static char controlPath[MAX_PATH], statusPath[MAX_PATH], statusTmpPath[MAX_PATH], presetsPath[MAX_PATH];
+static wchar_t controlPath[MAX_PATH], statusPath[MAX_PATH], statusTmpPath[MAX_PATH], presetsPath[MAX_PATH];
 static char controlFilterBuf[FILTER_BUFSIZE] = "";
 static char controlData[CONTROL_MAX_FILE_SIZE + 1];
 static ControlEntry controlEntries[CONTROL_MAX_ENTRIES];
@@ -117,6 +118,17 @@ const char* controlPresetName(int index) {
 void controlCancelTimer() {
     timedActive = 0;
     statusDirty = 1;
+}
+
+BOOL controlGetDeadline(DWORD *deadline) {
+    *deadline = timedDeadline;
+    return timedActive;
+}
+
+void controlRestoreDeadline(DWORD deadline) {
+    timedActive = 1;
+    timedDeadline = deadline;
+    controlTouch();
 }
 
 DWORD controlRemainingMs() {
@@ -290,77 +302,29 @@ invalidInt:
     return 0;
 }
 
-static void applyKeyValue(const char *key, const char *value) {
-    short flag = 0;
-    int number = 0;
-    parseOn(value, &flag);
-
-    if (strcmp(key, "lag") == 0) writeFlag(&lagEnabled, flag);
-    else if (strcmp(key, "lag-inbound") == 0) writeFlag(&lagInbound, flag);
-    else if (strcmp(key, "lag-outbound") == 0) writeFlag(&lagOutbound, flag);
-    else if (strcmp(key, "lag-time") == 0) {
-        parseInt(value, 0, 15000, &number);
-        writeFlag(&lagTime, (short)number);
-    } else if (strcmp(key, "drop") == 0) writeFlag(&dropEnabled, flag);
-    else if (strcmp(key, "drop-inbound") == 0) writeFlag(&dropInbound, flag);
-    else if (strcmp(key, "drop-outbound") == 0) writeFlag(&dropOutbound, flag);
-    else if (strcmp(key, "drop-chance") == 0) parseChance(value, &dropChance);
-    else if (strcmp(key, "throttle") == 0) writeFlag(&throttleEnabled, flag);
-    else if (strcmp(key, "throttle-inbound") == 0) writeFlag(&throttleInbound, flag);
-    else if (strcmp(key, "throttle-outbound") == 0) writeFlag(&throttleOutbound, flag);
-    else if (strcmp(key, "throttle-chance") == 0) parseChance(value, &throttleChance);
-    else if (strcmp(key, "throttle-frame") == 0) {
-        parseInt(value, 0, 1000, &number);
-        writeFlag(&throttleFrame, (short)number);
-    } else if (strcmp(key, "throttle-drop") == 0) writeFlag(&throttleDropThrottled, flag);
-    else if (strcmp(key, "ood") == 0) writeFlag(&oodEnabled, flag);
-    else if (strcmp(key, "ood-inbound") == 0) writeFlag(&oodInbound, flag);
-    else if (strcmp(key, "ood-outbound") == 0) writeFlag(&oodOutbound, flag);
-    else if (strcmp(key, "ood-chance") == 0) parseChance(value, &oodChance);
-    else if (strcmp(key, "duplicate") == 0) writeFlag(&dupEnabled, flag);
-    else if (strcmp(key, "duplicate-inbound") == 0) writeFlag(&dupInbound, flag);
-    else if (strcmp(key, "duplicate-outbound") == 0) writeFlag(&dupOutbound, flag);
-    else if (strcmp(key, "duplicate-chance") == 0) parseChance(value, &dupChance);
-    else if (strcmp(key, "duplicate-count") == 0) {
-        parseInt(value, 2, 50, &number);
-        writeFlag(&dupCount, (short)number);
-    } else if (strcmp(key, "tamper") == 0) writeFlag(&tamperEnabled, flag);
-    else if (strcmp(key, "tamper-inbound") == 0) writeFlag(&tamperInbound, flag);
-    else if (strcmp(key, "tamper-outbound") == 0) writeFlag(&tamperOutbound, flag);
-    else if (strcmp(key, "tamper-chance") == 0) parseChance(value, &tamperChance);
-    else if (strcmp(key, "tamper-checksum") == 0) writeFlag(&tamperDoChecksum, flag);
-    else if (strcmp(key, "reset") == 0) writeFlag(&resetEnabled, flag);
-    else if (strcmp(key, "reset-inbound") == 0) writeFlag(&resetInbound, flag);
-    else if (strcmp(key, "reset-outbound") == 0) writeFlag(&resetOutbound, flag);
-    else if (strcmp(key, "reset-chance") == 0) parseChance(value, &resetChance);
-    else if (strcmp(key, "bandwidth") == 0) writeFlag(&bandwidthEnabled, flag);
-    else if (strcmp(key, "bandwidth-inbound") == 0) writeFlag(&bandwidthInbound, flag);
-    else if (strcmp(key, "bandwidth-outbound") == 0) writeFlag(&bandwidthOutbound, flag);
-    else if (strcmp(key, "bandwidth-limit") == 0) {
-        parseInt(value, 0, 99999, &number);
-        InterlockedExchange((LONG*)&bandwidthLimit, number);
-    }
+#define CONTROL_FIELDS(X)  \
+    X(lagEnabled) X(lagInbound) X(lagOutbound) X(lagTime) \
+    X(dropEnabled) X(dropInbound) X(dropOutbound) X(dropChance) \
+    X(throttleEnabled) X(throttleInbound) X(throttleOutbound) X(throttleChance) \
+    X(throttleFrame) X(throttleDropThrottled) X(oodEnabled) X(oodInbound) \
+    X(oodOutbound) X(oodChance) X(dupEnabled) X(dupInbound) \
+    X(dupOutbound) X(dupChance) X(dupCount) X(tamperEnabled) \
+    X(tamperInbound) X(tamperOutbound) X(tamperChance) X(tamperDoChecksum) \
+    X(resetEnabled) X(resetInbound) X(resetOutbound) X(resetChance) \
+    X(bandwidthEnabled) X(bandwidthInbound) X(bandwidthOutbound) X(bandwidthLimit)
+static void captureSnapshot(ControlSnapshot *snapshot) {
+#define CAPTURE(field) snapshot->field = field;
+    CONTROL_FIELDS(CAPTURE)
+#undef CAPTURE
 }
 
-static void applyModuleDefaults() {
-    static const char *defaults[][2] = {
-        {"lag", "off"}, {"lag-inbound", "on"}, {"lag-outbound", "on"}, {"lag-time", "50"},
-        {"drop", "off"}, {"drop-inbound", "on"}, {"drop-outbound", "on"}, {"drop-chance", "0"},
-        {"throttle", "off"}, {"throttle-inbound", "on"}, {"throttle-outbound", "on"},
-        {"throttle-chance", "10"}, {"throttle-frame", "30"}, {"throttle-drop", "off"},
-        {"ood", "off"}, {"ood-inbound", "on"}, {"ood-outbound", "on"}, {"ood-chance", "10"},
-        {"duplicate", "off"}, {"duplicate-inbound", "on"}, {"duplicate-outbound", "on"},
-        {"duplicate-chance", "10"}, {"duplicate-count", "2"},
-        {"tamper", "off"}, {"tamper-inbound", "on"}, {"tamper-outbound", "on"},
-        {"tamper-chance", "10"}, {"tamper-checksum", "on"},
-        {"reset", "off"}, {"reset-inbound", "on"}, {"reset-outbound", "on"}, {"reset-chance", "0"},
-        {"bandwidth", "off"}, {"bandwidth-inbound", "on"}, {"bandwidth-outbound", "on"}, {"bandwidth-limit", "10"}
-    };
-    size_t ix;
-    for (ix = 0; ix < sizeof(defaults) / sizeof(defaults[0]); ++ix) {
-        applyKeyValue(defaults[ix][0], defaults[ix][1]);
-    }
+void controlPublishSnapshot(const ControlSnapshot *snapshot) {
+    if (!snapshot) return;
+#define PUBLISH(field) field = snapshot->field;
+    CONTROL_FIELDS(PUBLISH)
+#undef PUBLISH
 }
+#undef CONTROL_FIELDS
 
 static void snapshotDefaults(ControlSnapshot *snapshot) {
     memset(snapshot, 0, sizeof(*snapshot));
@@ -483,8 +447,8 @@ static int parseEntries(char *data, DWORD size, ControlEntry *entries, int *entr
     return 1;
 }
 
-static int readDataFile(const char *path, char *data, DWORD *size, FILETIME *writeTime) {
-    HANDLE file = CreateFileA(path, GENERIC_READ,
+static int readDataFile(const wchar_t *path, char *data, DWORD *size, FILETIME *writeTime) {
+    HANDLE file = CreateFileW(path, GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     DWORD bytesRead = 0;
@@ -493,18 +457,18 @@ static int readDataFile(const char *path, char *data, DWORD *size, FILETIME *wri
     if (file == INVALID_HANDLE_VALUE) {
         DWORD error = GetLastError();
         if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return 0;
-        setError("cannot open %s (Windows error %lu)", path, error);
+        setError("cannot open control or preset file (Windows error %lu)", error);
         return -1;
     }
     if (GetFileSize(file, NULL) > CONTROL_MAX_FILE_SIZE) {
         CloseHandle(file);
-        setError("%s exceeds %d bytes", path, CONTROL_MAX_FILE_SIZE);
+        setError("control or preset file exceeds %d bytes", CONTROL_MAX_FILE_SIZE);
         return -1;
     }
     if (!GetFileInformationByHandle(file, &info)) {
         DWORD error = GetLastError();
         CloseHandle(file);
-        setError("cannot inspect %s (Windows error %lu)", path, error);
+        setError("cannot inspect control or preset file (Windows error %lu)", error);
         return -1;
     }
     *writeTime = info.ftLastWriteTime;
@@ -512,7 +476,7 @@ static int readDataFile(const char *path, char *data, DWORD *size, FILETIME *wri
     if (!ok) {
         DWORD error = GetLastError();
         CloseHandle(file);
-        setError("cannot read %s (Windows error %lu)", path, error);
+        setError("cannot read control or preset file (Windows error %lu)", error);
         return -1;
     }
     CloseHandle(file);
@@ -543,26 +507,30 @@ static void recordSceneBaseline() {
     sceneSendFailBase = sendFailTotal;
 }
 
-static void completeSuccessfulRequest(DWORD durationMs) {
+static void completeSuccessfulRequest(BOOL timed, DWORD deadline) {
     controlApplyState = "ok";
     controlCancelTimer();
-    if (durationMs > 0 && controlRunning) {
-        timedDeadline = GetTickCount() + durationMs;
-        timedActive = 1;
-    }
+    if (timed && controlRunning) controlRestoreDeadline(deadline);
     recordSceneBaseline();
 }
 
 static int loadPresetEntries(const PresetDefinition *preset, char *data,
     ControlEntry *entries, int *count) {
-    char path[MAX_PATH];
+    wchar_t path[MAX_PATH];
+    size_t dirLen = wcslen(presetsPath), nameLen = strlen(preset->fileName), jx;
     DWORD size = 0;
     FILETIME writeTime = {0, 0};
     int readResult, ix;
-    sprintf(path, "%s\\%s", presetsPath, preset->fileName);
+    if (dirLen + 1 + nameLen >= MAX_PATH) {
+        setError("preset file path is too long");
+        return 0;
+    }
+    wmemcpy(path, presetsPath, dirLen);
+    path[dirLen++] = L'\\';
+    for (jx = 0; jx <= nameLen; ++jx) path[dirLen + jx] = (unsigned char)preset->fileName[jx];
     readResult = readDataFile(path, data, &size, &writeTime);
     if (readResult == 0) {
-        setError("preset file not found: %s", path);
+        setError("preset file not found: %s", preset->fileName);
         return 0;
     }
     if (readResult < 0 || !parseEntries(data, size, entries, count)) return 0;
@@ -616,6 +584,8 @@ BOOL controlApplyPreset(int index, DWORD durationMs, char error[]) {
     char *data = NULL;
     ControlEntry entries[CONTROL_MAX_ENTRIES];
     int count = 0, ix, ok = 0;
+    DWORD deadline;
+    ControlSnapshot snapshot;
 
     if (index < 0 || index >= controlPresetCount()) {
         setError("invalid preset index %d", index);
@@ -637,19 +607,18 @@ BOOL controlApplyPreset(int index, DWORD durationMs, char error[]) {
     }
     if (!loadPresetEntries(preset, data, entries, &count)) goto done;
 
+    snapshotDefaults(&snapshot);
+    for (ix = 0; ix < count; ++ix) snapshotKeyValue(&snapshot, entries[ix].key, entries[ix].value);
+    deadline = durationMs;
     beginApply();
-    applyModuleDefaults();
-    for (ix = 0; ix < count; ++ix) applyKeyValue(entries[ix].key, entries[ix].value);
-    strncpy(currentPreset, "custom", PRESET_NAME_SIZE - 1);
-    currentPreset[PRESET_NAME_SIZE - 1] = '\0';
     error[0] = '\0';
-    if (!controlApplyFiltering(NULL, 1, error)) {
+    if (!controlApplyFiltering(NULL, 1, &snapshot, durationMs > 0, &deadline, error)) {
         setError("%s", error[0] ? error : "failed to start filtering");
         goto finish;
     }
     strncpy(currentPreset, preset->name, PRESET_NAME_SIZE - 1);
     currentPreset[PRESET_NAME_SIZE - 1] = '\0';
-    completeSuccessfulRequest(durationMs);
+    completeSuccessfulRequest(durationMs > 0, deadline);
     ok = 1;
 
 finish:
@@ -667,7 +636,9 @@ static void applyControlFile(DWORD size, FILETIME writeTime) {
     ULONGLONG hash = hashControlContent(size);
     int count = 0;
     int ix;
-    int hasFilter = 0, hasFiltering = 0;
+    int hasFilter = 0;
+    ControlSnapshot snapshot;
+    DWORD deadline;
     short filteringRequested = controlRunning;
     short exitValue = 0;
     int durationMs = 0;
@@ -687,7 +658,6 @@ static void applyControlFile(DWORD size, FILETIME writeTime) {
     for (ix = 0; ix < count; ++ix) {
         if (strcmp(controlEntries[ix].key, "filtering") == 0) {
             parseOn(controlEntries[ix].value, &filteringRequested);
-            hasFiltering = 1;
         } else if (strcmp(controlEntries[ix].key, "duration-ms") == 0) {
             parseInt(controlEntries[ix].value, 0, DURATION_MAX_MS, &durationMs);
         } else if (strcmp(controlEntries[ix].key, "preset-name") == 0) {
@@ -703,6 +673,7 @@ static void applyControlFile(DWORD size, FILETIME writeTime) {
         goto done;
     }
 
+    captureSnapshot(&snapshot);
     for (ix = 0; ix < count; ++ix) {
         const char *key = controlEntries[ix].key;
         const char *value = controlEntries[ix].value;
@@ -713,7 +684,7 @@ static void applyControlFile(DWORD size, FILETIME writeTime) {
             parseOn(value, &exitValue);
         } else if (strcmp(key, "filtering") != 0 && strcmp(key, "duration-ms") != 0
             && strcmp(key, "preset-name") != 0) {
-            applyKeyValue(key, value);
+            snapshotKeyValue(&snapshot, key, value);
         }
     }
 
@@ -721,16 +692,16 @@ static void applyControlFile(DWORD size, FILETIME writeTime) {
         exitRequested = 1;
         controlApplyState = "ok";
     } else {
-        if (hasFilter || hasFiltering) {
-            error[0] = '\0';
-            if (!controlApplyFiltering(hasFilter ? controlFilterBuf : NULL, filteringRequested, error)) {
-                setError("%s", error[0] ? error : "failed to apply filtering state");
-                goto done;
-            }
+        deadline = (DWORD)durationMs;
+        error[0] = '\0';
+        if (!controlApplyFiltering(hasFilter ? controlFilterBuf : NULL, filteringRequested,
+                &snapshot, durationMs > 0, &deadline, error)) {
+            setError("%s", error[0] ? error : "failed to apply filtering state");
+            goto done;
         }
         strncpy(currentPreset, presetName, PRESET_NAME_SIZE - 1);
         currentPreset[PRESET_NAME_SIZE - 1] = '\0';
-        completeSuccessfulRequest(durationMs);
+        completeSuccessfulRequest(durationMs > 0, deadline);
     }
 
 done:
@@ -739,11 +710,11 @@ done:
 
 static void processTimedStop() {
     char error[MSG_BUFSIZE];
-    if (!timedActive || (LONG)(GetTickCount() - timedDeadline) < 0) return;
+    if (!timedActive || !divertTimedOut()) return;
     controlCancelTimer();
     beginApply();
     error[0] = '\0';
-    if (!controlApplyFiltering(NULL, 0, error)) {
+    if (!controlApplyFiltering(NULL, 0, NULL, FALSE, NULL, error)) {
         setError("%s", error[0] ? error : "failed to stop timed scenario");
     } else {
         controlApplyState = "ok";
@@ -789,7 +760,7 @@ void controlGetCounterSummary(char *buf, int bufSize) {
 }
 
 static void writeStatusFile() {
-    FILE *f = fopen(statusTmpPath, "w");
+    FILE *f = _wfopen(statusTmpPath, L"w");
     if (!f) return;
     fprintf(f, "pid=%lu\n", (unsigned long)GetCurrentProcessId());
     fprintf(f, "running=%s\n", controlRunning ? "yes" : "no");
@@ -832,38 +803,47 @@ static void writeStatusFile() {
     fprintf(f, "scene_recv_total=%ld scene_drop_total=%ld scene_send_fail_total=%ld\n",
         (long)recvTotal - sceneRecvBase, (long)dropTotal - sceneDropBase,
         (long)sendFailTotal - sceneSendFailBase);
-    if (ferror(f) || fclose(f) != 0) return;
-    if (!MoveFileExA(statusTmpPath, statusPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    {
+        int failed = ferror(f);
+        if (fclose(f) != 0 || failed) return;
+    }
+    if (!MoveFileExW(statusTmpPath, statusPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         LOG("Failed to replace status file (%lu)", GetLastError());
     }
 }
 
-void controlStart() {
-    char path[MAX_PATH];
-    char *p;
-    GetModuleFileNameA(NULL, path, MAX_PATH);
-    p = strrchr(path, '\\');
-    if (!p) p = strrchr(path, '/');
-    if (!p) p = path - 1;
-    strcpy(controlPath, path);
-    strcpy(controlPath + (p + 1 - path), CONTROL_FILE);
-    strcpy(statusPath, path);
-    strcpy(statusPath + (p + 1 - path), STATUS_FILE);
-    strcpy(statusTmpPath, path);
-    strcpy(statusTmpPath + (p + 1 - path), STATUS_TMP_FILE);
-    strcpy(presetsPath, path);
-    strcpy(presetsPath + (p + 1 - path), PRESET_DIR);
+BOOL appSidecarPath(const wchar_t *relative, wchar_t *path, DWORD capacity) {
+    wchar_t *separator;
+    DWORD length = GetModuleFileNameW(NULL, path, capacity);
+    size_t prefix, tail = wcslen(relative);
+    if (!length || length >= capacity) return FALSE;
+    separator = wcsrchr(path, L'\\');
+    if (!separator) separator = wcsrchr(path, L'/');
+    if (!separator) return FALSE;
+    prefix = (size_t)(separator + 1 - path);
+    if (tail >= capacity - prefix) return FALSE;
+    wmemcpy(path + prefix, relative, tail + 1);
+    return TRUE;
+}
+
+BOOL controlStart(void) {
+    if (!appSidecarPath(CONTROL_FILE, controlPath, MAX_PATH)
+        || !appSidecarPath(STATUS_FILE, statusPath, MAX_PATH)
+        || !appSidecarPath(STATUS_TMP_FILE, statusTmpPath, MAX_PATH)
+        || !appSidecarPath(PRESET_DIR, presetsPath, MAX_PATH)) return FALSE;
     recordSceneBaseline();
     writeStatusFile();
+    return TRUE;
 }
 
 void controlPoll() {
     DWORD now = GetTickCount();
     DWORD size = 0;
     FILETIME writeTime = {0, 0};
-    int readResult = readControlFile(&size, &writeTime);
-    if (readResult > 0) applyControlFile(size, writeTime);
+    int readResult;
     processTimedStop();
+    readResult = readControlFile(&size, &writeTime);
+    if (readResult > 0) applyControlFile(size, writeTime);
     if (statusDirty || timedActive || now - lastStatusTick >= STATUS_WRITE_MS) {
         lastStatusTick = now;
         statusDirty = 0;

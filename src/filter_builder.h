@@ -1,5 +1,9 @@
 #pragma once
 
+#define FILTER_BUILDER_ERROR_SIZE 512
+#define FILTER_IPV4 4
+#define FILTER_IPV6 6
+
 #define FILTER_RULE_MAX 8
 #define FILTER_ADDRESS_MAX 32
 #define FILTER_PORT_MAX 16

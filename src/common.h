@@ -198,7 +198,8 @@ typedef struct {
 // ---- 主线程控制通道 ----
 extern volatile short controlRunning;
 extern char controlRunningFilter[FILTER_BUFSIZE];
-void controlStart();
+BOOL controlStart(void);
+BOOL appSidecarPath(const wchar_t *relative, wchar_t *path, DWORD capacity);
 void controlPoll();
 void controlStop();
 void controlTouch();
@@ -212,18 +213,19 @@ DWORD controlRemainingMs();
 void controlGetSummary(char *buf, int bufSize);
 void controlGetCounterSummary(char *buf, int bufSize);
 const char* controlGetLastError();
-BOOL controlApplyFiltering(const char *filter, short filtering, char error[]);
-
-// 域名解析：生成双向 IP 过滤表达式，不自动启动注入
-BOOL buildDomainFilter(const char *domain, char *filter, int filterSize,
-    int *addressCount, char error[]);
-
+BOOL controlApplyFiltering(const char *filter, short filtering, const ControlSnapshot *snapshot,
+    BOOL timed, DWORD *deadline, char error[]);
+BOOL controlGetDeadline(DWORD *deadline);
+void controlRestoreDeadline(DWORD deadline);
+void controlPublishSnapshot(const ControlSnapshot *snapshot);
 
 // Iup GUI
 void showStatus(const char* line);
 
 // WinDivert
-int divertStart(const char * filter, char buf[]);
+int divertStart(const char *filter, const ControlSnapshot *snapshot, BOOL timed, DWORD *deadline, BOOL relative, char buf[]);
+BOOL divertUpdateConfig(const ControlSnapshot *snapshot, BOOL timed, DWORD *deadline);
+BOOL divertTimedOut(void);
 void divertStop();
 
 // utils

@@ -14,6 +14,9 @@
 
 static HANDLE divertHandle;
 static volatile short stopLooping;
+static BOOL deadlineEnabled;
+static DWORD filterDeadline;
+static volatile LONG timedOut;
 static HANDLE loopThread, clockThread, mutex;
 volatile LONG recvTotal = 0, sendTotal = 0, sendFailTotal = 0;
 
@@ -78,7 +81,7 @@ void dumpPacket(char *buf, int len, PWINDIVERT_ADDRESS paddr) {
 #define dumpPacket(x, y, z)
 #endif
 
-int divertStart(const char *filter, char buf[]) {
+int divertStart(const char *filter, const ControlSnapshot *snapshot, BOOL timed, DWORD *deadline, BOOL relative, char buf[]) {
     int ix;
 
     divertHandle = WinDivertOpen(filter, WINDIVERT_LAYER_NETWORK, DIVERT_PRIORITY, 0);
@@ -109,7 +112,9 @@ int divertStart(const char *filter, char buf[]) {
     // kick off the loop
     LOG("Creating threads and mutex...");
     stopLooping = FALSE;
-    mutex = CreateMutex(NULL, FALSE, NULL);
+    InterlockedExchange(&timedOut, FALSE);
+    /* Gate packet workers until both threads exist and the snapshot is ready. */
+    mutex = CreateMutex(NULL, TRUE, NULL);
     if (mutex == NULL) {
         sprintf(buf, "Failed to create mutex (%lu)", GetLastError());
         WinDivertClose(divertHandle);
@@ -120,6 +125,7 @@ int divertStart(const char *filter, char buf[]) {
     loopThread = CreateThread(NULL, 1, (LPTHREAD_START_ROUTINE)divertReadLoop, NULL, 0, NULL);
     if (loopThread == NULL) {
         sprintf(buf, "Failed to create recv loop thread (%lu)", GetLastError());
+        ReleaseMutex(mutex);
         CloseHandle(mutex);
         mutex = NULL;
         WinDivertClose(divertHandle);
@@ -129,8 +135,9 @@ int divertStart(const char *filter, char buf[]) {
     clockThread = CreateThread(NULL, 1, (LPTHREAD_START_ROUTINE)divertClockLoop, NULL, 0, NULL);
     if (clockThread == NULL) {
         sprintf(buf, "Failed to create clock loop thread (%lu)", GetLastError());
-        InterlockedIncrement16(&stopLooping);
+        InterlockedExchange16(&stopLooping, TRUE);
         WinDivertClose(divertHandle);
+        ReleaseMutex(mutex);
         WaitForSingleObject(loopThread, INFINITE);
         CloseHandle(loopThread);
         loopThread = NULL;
@@ -140,9 +147,49 @@ int divertStart(const char *filter, char buf[]) {
         return FALSE;
     }
 
+    controlPublishSnapshot(snapshot);
+    deadlineEnabled = timed;
+    if (timed) {
+        if (relative) *deadline += GetTickCount();
+        filterDeadline = *deadline;
+    }
+    ReleaseMutex(mutex);
     LOG("Threads created");
 
     return TRUE;
+}
+
+/* Only called with the packet mutex held. */
+static BOOL checkDeadline(void) {
+    if (deadlineEnabled && (LONG)(GetTickCount() - filterDeadline) >= 0) {
+        InterlockedExchange(&timedOut, TRUE);
+        InterlockedExchange16(&stopLooping, TRUE);
+    }
+    return stopLooping != 0;
+}
+
+BOOL divertTimedOut(void) {
+    return InterlockedCompareExchange(&timedOut, 0, 0) != 0;
+}
+
+BOOL divertUpdateConfig(const ControlSnapshot *snapshot, BOOL timed, DWORD *deadline) {
+    DWORD wait = WaitForSingleObject(mutex, INFINITE);
+    BOOL applied = FALSE;
+    if (wait == WAIT_OBJECT_0) {
+        if (!checkDeadline()) {
+            controlPublishSnapshot(snapshot);
+            deadlineEnabled = timed;
+            if (timed) {
+                *deadline += GetTickCount();
+                filterDeadline = *deadline;
+            }
+            applied = TRUE;
+        }
+        ReleaseMutex(mutex);
+    } else if (wait == WAIT_ABANDONED) {
+        ReleaseMutex(mutex);
+    }
+    return applied;
 }
 
 static int sendAllListPackets() {
@@ -275,7 +322,7 @@ static DWORD divertClockLoop(LPVOID arg) {
         switch(waitResult) {
             case WAIT_OBJECT_0:
                 /***************** enter critical region ************************/
-                divertConsumeStep();
+                if (!checkDeadline()) divertConsumeStep();
                 /***************** leave critical region ************************/
                 if (!ReleaseMutex(mutex)) {
                     InterlockedIncrement16(&stopLooping);
@@ -320,8 +367,9 @@ static DWORD divertClockLoop(LPVOID arg) {
                 // clean up by closing all modules
                 for (ix = 0; ix < MODULE_CNT; ++ix) {
                     Module *module = modules[ix];
-                    if (*(module->enabledFlag)) {
+                    if (module->lastEnabled) {
                         module->closeDown(head, tail);
+                        module->lastEnabled = 0;
                     } 
                 }
                 LOG("Send all packets upon closing");
@@ -390,7 +438,7 @@ static DWORD divertReadLoop(LPVOID arg) {
                 // create node and put it into the list
                 pnode = createNode(packetBuf, readLen, &addrBuf);
                 appendNode(pnode);
-                divertConsumeStep();
+                if (!checkDeadline()) divertConsumeStep();
                 /***************** leave critical region ************************/
                 if (!ReleaseMutex(mutex)) {
                     LOG("Fatal: Failed to release mutex (%lu)", GetLastError());
@@ -417,7 +465,7 @@ void divertStop() {
     threads[1] = clockThread;
 
     LOG("Stopping...");
-    InterlockedIncrement16(&stopLooping);
+    InterlockedExchange16(&stopLooping, TRUE);
     WaitForMultipleObjects(2, threads, TRUE, INFINITE);
     CloseHandle(loopThread);
     CloseHandle(clockThread);

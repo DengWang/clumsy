@@ -40,6 +40,13 @@ pub fn build(b: *std.build.Builder) void {
     }
 
     b.installFile("etc/config.txt", b.fmt("{s}/config.txt", .{prefix}));
+    const presets = [_][]const u8{
+        "balanced", "blackout", "high-latency", "high-loss", "light-latency",
+        "light-loss", "medium-latency", "reorder", "severe",
+    };
+    for (presets) |preset| {
+        b.installFile(b.fmt("presets/{s}.control", .{preset}), b.fmt("{s}/presets/{s}.control", .{prefix, preset}));
+    }
     if (conf == .Ship)
         b.installFile("LICENSE", b.fmt("{s}/License.txt", .{prefix}));
 
@@ -97,6 +104,9 @@ pub fn build(b: *std.build.Builder) void {
     exe.step.dependOn(&cmd.step);
     exe.addObjectFile(res_obj_path);
     exe.addCSourceFile("src/bandwidth.c", &.{""});
+    exe.addCSourceFile("src/control.c", &.{""});
+    exe.addCSourceFile("src/domain.c", &.{""});
+    exe.addCSourceFile("src/filter_builder.c", &.{""});
     exe.addCSourceFile("src/divert.c", &.{""});
     exe.addCSourceFile("src/drop.c", &.{""});
     exe.addCSourceFile("src/duplicate.c", &.{""});
@@ -108,7 +118,6 @@ pub fn build(b: *std.build.Builder) void {
     exe.addCSourceFile("src/reset.c", &.{""});
     exe.addCSourceFile("src/tamper.c", &.{""});
     exe.addCSourceFile("src/throttle.c", &.{""});
-    exe.addCSourceFile("src/utils.c", &.{""});
     exe.addCSourceFile("src/utils.c", &.{""});
 
     if (arch == .x86)
