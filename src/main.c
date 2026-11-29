@@ -29,7 +29,7 @@ static Ihandle *dialog, *topFrame, *bottomFrame, *scenarioFrame, *builderFrame;
 static Ihandle *builderUdpToggle, *builderTcpToggle, *builderDirectionList, *builderRuleOperatorList;
 static Ihandle *builderAddressInput, *builderAddressRoleList, *builderPortInput, *builderPortRoleList;
 static Ihandle *builderAddButton, *builderGenerateButton, *builderClearButton, *builderResolveButton, *builderDeleteButton;
-static Ihandle *builderRulesList, *builderDuplicateButton, *builderApplyButton;
+static Ihandle *builderRulesList, *builderDuplicateButton, *builderApplyButton, *builderDetailButton;
 static Ihandle *builderTemplateList, *builderTemplateButton, *builderDnsText, *filterMatchLabel;
 static DWORD filterMatchBase, filterMatchStarted;
 static Ihandle *builderNotice, *builderPreviewText, *activeFilterText, *builderAdvanced;
@@ -73,6 +73,7 @@ static int uiBuilderDeleteRuleCb(Ihandle *ih);
 static int uiBuilderDuplicateRuleCb(Ihandle *ih);
 static int uiBuilderSelectRuleCb(Ihandle *ih, char *text, int item, int state);
 static int uiBuilderApplyCb(Ihandle *ih);
+static int uiBuilderDetailCb(Ihandle *ih);
 static int uiBuilderGenerateCb(Ihandle *ih);
 static int uiTargetPresetSaveCb(Ihandle *ih);
 static int uiTargetPresetLoadCb(Ihandle *ih);
@@ -305,6 +306,7 @@ void init(int argc, char* argv[]) {
             ),
             builderRulesList = IupList(NULL),
             IupHbox(
+                builderDetailButton = IupButton("查看完整规则", NULL),
                 builderGenerateButton = IupButton("验证并预览", NULL),
                 builderApplyButton = IupButton("应用并启动", NULL),
                 NULL
@@ -403,6 +405,8 @@ void init(int argc, char* argv[]) {
         IupSetAttribute(advanced, "TITLE", "查看草稿与生效表达式");
         IupSetAttribute(advanced, "STATE", "CLOSE");
     }
+    IupSetAttribute(builderDetailButton, "TIP", "查看并复制选中规则的完整地址、端口和方向。");
+    IupSetCallback(builderDetailButton, "ACTION", uiBuilderDetailCb);
     IupSetCallback(builderRulesList, "ACTION", (Icallback)uiBuilderSelectRuleCb);
     IupSetCallback(builderDuplicateButton, "ACTION", uiBuilderDuplicateRuleCb);
     IupSetCallback(builderApplyButton, "ACTION", uiBuilderApplyCb);
@@ -728,6 +732,7 @@ static void updateBuilderButtons(void) {
     IupSetAttribute(builderDuplicateButton, "ACTIVE", selectedBuilderRule() &&
         builderInput.ruleCount < FILTER_RULE_MAX ? "YES" : "NO");
     IupSetAttribute(builderDeleteButton, "ACTIVE", enabled);
+    IupSetAttribute(builderDetailButton, "ACTIVE", enabled);
     IupSetAttribute(builderAddressInput, "ACTIVE", enabled);
     IupSetAttribute(builderPortInput, "ACTIVE", enabled);
     IupSetAttribute(builderAddressRoleList, "ACTIVE", enabled);
@@ -764,6 +769,18 @@ static const char* builderRoleText(int role) {
     return "源或目标";
 }
 
+/* Match the builder's address/port token separators for display. */
+static int hasScopeText(const char *value) {
+    return value[strspn(value, ", \t\n\r\f\v")] != '\0';
+}
+
+static const char *builderProtocolText(const FilterRule *rule) {
+    if (rule->protocols == FILTER_PROTOCOL_UDP) return "UDP";
+    if (rule->protocols == FILTER_PROTOCOL_TCP) return "TCP";
+    if (rule->protocols == (FILTER_PROTOCOL_UDP | FILTER_PROTOCOL_TCP)) return "UDP+TCP";
+    return hasScopeText(rule->ports) ? "UDP+TCP（按端口）" : "任意协议";
+}
+
 static void updateBuilderRulesText(void) {
     int ix, wasLoading = builderLoading;
     char key[12];
@@ -775,18 +792,16 @@ static void updateBuilderRulesText(void) {
     for (ix = 0; ix < builderInput.ruleCount; ++ix) {
         const FilterRule *rule = &builderInput.rules[ix];
         char line[FILTER_ADDRESS_TEXT_MAX + FILTER_PORT_TEXT_MAX + 120];
-        const char *protocol = rule->protocols == FILTER_PROTOCOL_UDP ? "UDP"
-            : rule->protocols == FILTER_PROTOCOL_TCP ? "TCP"
-            : rule->protocols == (FILTER_PROTOCOL_UDP | FILTER_PROTOCOL_TCP) ? "UDP+TCP"
-            : rule->ports[0] ? "UDP+TCP（按端口）" : "任意协议";
+        const char *protocol = builderProtocolText(rule);
+        const int hasAddress = hasScopeText(rule->addresses), hasPort = hasScopeText(rule->ports);
         const char *existing;
         snprintf(key, sizeof(key), "%d", ix + 1);
-        if (!rule->addresses[0] && !rule->ports[0]) {
+        if (!hasAddress && !hasPort) {
             snprintf(line, sizeof(line), "%d. %s | 请填写地址或端口", ix + 1, protocol);
         } else {
             snprintf(line, sizeof(line), "%d. %s | %s地址 %s | %s端口 %s", ix + 1, protocol,
-                builderRoleText(rule->addressRole), rule->addresses[0] ? rule->addresses : "任意",
-                builderRoleText(rule->portRole), rule->ports[0] ? rule->ports : "任意");
+                builderRoleText(rule->addressRole), hasAddress ? rule->addresses : "任意",
+                builderRoleText(rule->portRole), hasPort ? rule->ports : "任意");
         }
         existing = IupGetAttribute(builderRulesList, key);
         if (!existing || strcmp(existing, line) != 0) IupStoreAttribute(builderRulesList, key, line);
@@ -985,14 +1000,85 @@ static int selectedTargetPreset(void) {
     return index >= 0 && index < targetPresets.count ? index : -1;
 }
 
+static int closeBuilderPopup(Ihandle *button) {
+    UNREFERENCED_PARAMETER(button);
+    return IUP_CLOSE;
+}
+
+static int acceptBuilderPopup(Ihandle *button) {
+    IupSetInt(IupGetDialog(button), "BUILDERACCEPTED", 1);
+    return IUP_CLOSE;
+}
+
+static void setupBuilderPopup(Ihandle *popup, const char *title) {
+    IupSetAttribute(popup, "TITLE", title);
+    IupSetAttribute(popup, "MARGIN", "12x10");
+    IupSetAttribute(popup, "GAP", "8");
+    IupSetAttribute(popup, "RESIZE", "NO");
+    IupSetAttributeHandle(popup, "PARENTDIALOG", dialog);
+}
+
+static int confirmTargetChange(const char *title, const char *message, const char *action) {
+    Ihandle *cancel = IupButton("取消", NULL), *accept = IupButton(action, NULL);
+    Ihandle *popup = IupDialog(IupVbox(IupLabel(message),
+        IupHbox(IupFill(), cancel, accept, NULL), NULL));
+    int accepted;
+    setupBuilderPopup(popup, title);
+    IupSetAttributeHandle(popup, "DEFAULTENTER", cancel);
+    IupSetAttributeHandle(popup, "DEFAULTESC", cancel);
+    IupSetAttributeHandle(popup, "STARTFOCUS", cancel);
+    IupSetCallback(cancel, "ACTION", closeBuilderPopup);
+    IupSetCallback(accept, "ACTION", acceptBuilderPopup);
+    IupPopup(popup, IUP_CENTERPARENT, IUP_CENTERPARENT);
+    accepted = IupGetInt(popup, "BUILDERACCEPTED");
+    IupDestroy(popup);
+    return accepted;
+}
+
+static int uiBuilderDetailCb(Ihandle *ih) {
+    const FilterRule *rule = selectedBuilderRule();
+    char details[FILTER_ADDRESS_TEXT_MAX + FILTER_PORT_TEXT_MAX + 384];
+    Ihandle *body, *close, *popup;
+    UNREFERENCED_PARAMETER(ih);
+    if (!rule) return IUP_DEFAULT;
+    if (!builderFieldsFit()) {
+        showBuilderError("请先缩短当前输入，再查看完整规则。");
+        return IUP_DEFAULT;
+    }
+    snprintf(details, sizeof(details),
+        "草稿第 %d 条｜%s\r\n网络方向（整个草稿）：%s\r\n\r\n"
+        "%s地址：%s\r\n\r\n%s端口：%s%s",
+        builderSelected + 1, builderProtocolText(rule), builderDirectionText(),
+        builderRoleText(rule->addressRole), hasScopeText(rule->addresses) ? rule->addresses : "任意",
+        builderRoleText(rule->portRole), hasScopeText(rule->ports) ? rule->ports : "任意",
+        !hasScopeText(rule->addresses) && !hasScopeText(rule->ports)
+            ? "\r\n\r\n此规则尚未填写地址或端口，不能验证。" : "");
+    body = IupMultiLine(NULL);
+    close = IupButton("关闭", NULL);
+    popup = IupDialog(IupVbox(body, IupHbox(IupFill(), close, NULL), NULL));
+    setupBuilderPopup(popup, "完整草稿规则（只读）");
+    IupSetAttribute(body, "READONLY", "YES");
+    IupSetAttribute(body, "WORDWRAP", "YES");
+    IupSetAttribute(body, "VISIBLECOLUMNS", "54");
+    IupSetAttribute(body, "VISIBLELINES", "9");
+    IupSetAttribute(body, "EXPAND", "HORIZONTAL");
+    IupStoreAttribute(body, "VALUE", details);
+    IupSetAttributeHandle(popup, "STARTFOCUS", close);
+    IupSetAttributeHandle(popup, "DEFAULTESC", close);
+    IupSetCallback(close, "ACTION", closeBuilderPopup);
+    IupPopup(popup, IUP_CENTERPARENT, IUP_CENTERPARENT);
+    IupDestroy(popup);
+    return IUP_DEFAULT;
+}
+
 static int uiTargetPresetLoadCb(Ihandle *ih) {
     int i = selectedTargetPreset();
     UNREFERENCED_PARAMETER(ih);
     if (i < 0) return IUP_DEFAULT;
     if (!builderFieldsFit() || (!filterDraftEqual(&builderInput, &builderCleanDraft)
         && !filterDraftEqual(&builderInput, &targetPresets.items[i].draft))) {
-        if (IupAlarm("加载目标预设", "加载会替换未保存的规则草稿。正在运行的过滤不会改变。",
-                "替换草稿", "取消", NULL) != 1) return IUP_DEFAULT;
+        if (!confirmTargetChange("加载目标预设", "加载会替换未保存的规则草稿。\n正在运行的过滤不会改变。",
+                "替换草稿")) return IUP_DEFAULT;
     }
     builderInput = targetPresets.items[i].draft;
     builderCleanDraft = builderInput;
@@ -1019,16 +1105,6 @@ static int targetNameToUtf8(char local[], char result[FILTER_PRESET_NAME_MAX]) {
         result, FILTER_PRESET_NAME_MAX, NULL, NULL) != 0;
 }
 
-static int uiTargetNameAccept(Ihandle *ih) {
-    IupSetInt(IupGetDialog(ih), "TARGETNAMEACCEPTED", 1);
-    return IUP_CLOSE;
-}
-
-static int uiTargetNameCancel(Ihandle *ih) {
-    UNREFERENCED_PARAMETER(ih);
-    return IUP_CLOSE;
-}
-
 static int askTargetName(char local[], size_t capacity) {
     Ihandle *name = IupText(NULL), *save = IupButton("保存", NULL), *cancel = IupButton("取消", NULL);
     Ihandle *popup = IupDialog(IupVbox(
@@ -1038,18 +1114,14 @@ static int askTargetName(char local[], size_t capacity) {
     int accepted;
     IupSetAttribute(name, "EXPAND", "HORIZONTAL");
     IupSetAttribute(name, "VISIBLECOLUMNS", "28");
-    IupSetAttribute(popup, "TITLE", "保存过滤目标");
-    IupSetAttribute(popup, "MARGIN", "12x10");
-    IupSetAttribute(popup, "GAP", "8");
-    IupSetAttribute(popup, "RESIZE", "NO");
-    IupSetAttributeHandle(popup, "PARENTDIALOG", dialog);
-    IupSetAttributeHandle(popup, "DEFAULTENTER", save);
+    setupBuilderPopup(popup, "保存过滤目标");
+    /* Do not submit on Enter while editing or confirming an IME candidate. */
     IupSetAttributeHandle(popup, "DEFAULTESC", cancel);
     IupSetAttributeHandle(popup, "STARTFOCUS", name);
-    IupSetCallback(save, "ACTION", uiTargetNameAccept);
-    IupSetCallback(cancel, "ACTION", uiTargetNameCancel);
+    IupSetCallback(save, "ACTION", acceptBuilderPopup);
+    IupSetCallback(cancel, "ACTION", closeBuilderPopup);
     IupPopup(popup, IUP_CENTERPARENT, IUP_CENTERPARENT);
-    accepted = IupGetInt(popup, "TARGETNAMEACCEPTED");
+    accepted = IupGetInt(popup, "BUILDERACCEPTED");
     if (accepted) {
         value = IupGetAttribute(name, "VALUE");
         if (value && strlen(value) < capacity) memcpy(local, value, strlen(value) + 1);
@@ -1070,8 +1142,8 @@ static int uiTargetPresetSaveCb(Ihandle *ih) {
         return IUP_DEFAULT;
     }
     i = filterPresetsFind(&targetPresets, name);
-    if (i >= 0 && IupAlarm("同名过滤目标", "要用当前草稿覆盖同名预设吗？",
-            "覆盖预设", "取消", NULL) != 1) return IUP_DEFAULT;
+    if (i >= 0 && !confirmTargetChange("同名过滤目标", "要用当前草稿覆盖同名预设吗？",
+            "覆盖预设")) return IUP_DEFAULT;
     if (i < 0 && targetPresets.count >= FILTER_PRESET_MAX) {
         showBuilderError("最多保存 16 个过滤目标，请删除不再使用的预设。");
         return IUP_DEFAULT;
@@ -1102,8 +1174,8 @@ static int uiTargetPresetDeleteCb(Ihandle *ih) {
     int i = selectedTargetPreset(), tail;
     UNREFERENCED_PARAMETER(ih);
     if (!targetPresetsWritable || i < 0
-        || IupAlarm("删除过滤目标", "删除选中的已保存预设？当前草稿和生效过滤不受影响。",
-            "删除预设", "取消", NULL) != 1) return IUP_DEFAULT;
+        || !confirmTargetChange("删除过滤目标", "删除选中的已保存预设？\n当前草稿和生效过滤不受影响。",
+            "删除预设")) return IUP_DEFAULT;
     candidate = malloc(sizeof(*candidate));
     if (!candidate) {
         showBuilderError("内存不足，无法删除过滤目标。");

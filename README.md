@@ -31,6 +31,8 @@ The rule draft starts empty. Choose a target template and add it explicitly, or 
 
 Check the direction and rule combination above the list, and each rule's protocol, address and port in the list. Validate before applying. The status next to the draft shows what is running independently of the current edits; expand the details to compare the two read-only expressions. Editing, validating, or loading a draft never changes the running filter.
 
+Select **查看完整规则** to see and copy long address or port lists without changing the draft. Saving a named target requires deliberately activating Save; Enter in the name field does not submit. Overwrite, Delete and Replace Draft confirmations start on Cancel (Esc also cancels). Use Tab to focus the action and Space to activate it, or click it.
+
 ## Tests
 
 Run `bash tests/run-filter-builder.sh` for the portable expression-generator checks. This suite uses a fixed resolver and does not exercise the Windows UI, timer, or driver.
