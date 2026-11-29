@@ -83,7 +83,32 @@ static void testTemplatesAndAddressLookup(void) {
     assert(!filterResolveAddressList("localhost invalid.example", addresses, &count, error) && count == 0);
 }
 
+static void testFirstTemplateDoesNotBroadenScope(void) {
+    FilterBuilderInput draft = {0};
+    char expression[1024], error[FILTER_BUILDER_ERROR_SIZE];
+
+    assert(!buildFilterExpression(&draft, expression, sizeof(expression), error) && !expression[0]);
+    assert(filterDraftAddTemplate(&draft, FILTER_TEMPLATE_SERVER) == 0);
+    assert(draft.ruleCount == 1 && !draft.rules[0].ports[0]);
+    strcpy(draft.rules[0].addresses, "192.0.2.10");
+    assert(buildFilterExpression(&draft, expression, sizeof(expression), error));
+    assert(strstr(expression, "192.0.2.10") && !strstr(expression, "loopback") && !strstr(expression, "5056"));
+
+    memset(&draft, 0, sizeof(draft));
+    assert(filterDraftAddTemplate(&draft, FILTER_TEMPLATE_PORTS) == 0);
+    assert(draft.ruleCount == 1 && !draft.rules[0].addresses[0]);
+    strcpy(draft.rules[0].ports, "9001");
+    assert(buildFilterExpression(&draft, expression, sizeof(expression), error));
+    assert(strstr(expression, "udp.DstPort == 9001") && strstr(expression, "tcp.DstPort == 9001"));
+    assert(!strstr(expression, "loopback") && !strstr(expression, "5056"));
+
+    assert(filterDraftAddTemplate(&draft, FILTER_TEMPLATE_LOOPBACK) == 1);
+    assert(buildFilterExpression(&draft, expression, sizeof(expression), error));
+    assert(strstr(expression, "9001") && strstr(expression, "outbound and loopback") && strstr(expression, "5056"));
+}
+
 int main(void) {
+    testFirstTemplateDoesNotBroadenScope();
     testDraftEditing();
     testTemplatesAndAddressLookup();
     FilterBuilderInput input;

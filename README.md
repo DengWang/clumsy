@@ -25,6 +25,12 @@ Simulate network latency, delay, packet loss with clumsy on Windows 7/8/10:
 
 MIT
 
+## Filter drafts
+
+The rule draft starts empty. Choose a target template and add it explicitly, or add a blank rule. The local UDP 5056 loopback template is never added automatically. Adding a template keeps any rules you deliberately added earlier.
+
+Check the direction and rule combination above the list, and each rule's protocol, address and port in the list. Validate before applying. The status next to the draft shows what is running independently of the current edits; expand the details to compare the two read-only expressions. Editing, validating, or loading a draft never changes the running filter.
+
 ## Tests
 
 Run `bash tests/run-filter-builder.sh` for the portable expression-generator checks. This suite uses a fixed resolver and does not exercise the Windows UI, timer, or driver.
