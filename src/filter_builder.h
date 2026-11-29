@@ -22,6 +22,10 @@
 #define FILTER_DIRECTION_OUTBOUND 1
 #define FILTER_DIRECTION_INBOUND 2
 
+#define FILTER_TEMPLATE_LOOPBACK 1
+#define FILTER_TEMPLATE_SERVER 2
+#define FILTER_TEMPLATE_PORTS 3
+
 #define FILTER_COMBINE_OR 0
 #define FILTER_COMBINE_AND 1
 
@@ -55,3 +59,13 @@ int resolveDomainAddresses(const char *domain, FilterAddress *output,
     int outputMax, int *outputCount, char error[]);
 int buildFilterExpression(const FilterBuilderInput *input, char *filter,
     int filterSize, char error[]);
+
+/* Resolve the same address list used for building a filter. A blank list is valid. */
+int filterResolveAddressList(const char *text, FilterAddress addresses[FILTER_ADDRESS_MAX],
+    int *addressCount, char error[]);
+
+/* Rule-list operations. Return the selected index after mutation, or -1 on failure.
+ * Deleting the final rule returns -1 with count zero. */
+int filterDraftAddRule(FilterBuilderInput *draft, int duplicateIndex);
+int filterDraftDeleteRule(FilterBuilderInput *draft, int index);
+int filterDraftAddTemplate(FilterBuilderInput *draft, int templateId);

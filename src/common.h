@@ -121,7 +121,9 @@ int uiSyncInteger(Ihandle *ih);
 int uiSyncFixed(Ihandle *ih);
 int uiSyncInt32(Ihandle *ih);
 void uiSetInputValidity(Ihandle *ih, int valid, const char *error);
-int uiInputsValid();
+
+int uiInputsValid(void);
+int uiInputsValidExcept(Ihandle *ignored);
 void uiUpdateInputHint(Ihandle *ih);
 void uiUpdateActionAvailability();
 

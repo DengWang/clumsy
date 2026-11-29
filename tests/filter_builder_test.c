@@ -11,6 +11,7 @@ int resolveDomainAddresses(const char *name, FilterAddress *out, int max, int *c
         strcpy(error, "test resolver failure");
         return 0;
     }
+    if (!strcmp(name, "localhost")) name = "127.0.0.1";
     out->family = strchr(name, ':') ? FILTER_IPV6 : FILTER_IPV4;
     out->loopback = !strcmp(name, "127.0.0.1") || !strcmp(name, "::1");
     strcpy(out->host, name);
@@ -24,7 +25,67 @@ static void init(FilterBuilderInput *input) {
     input->rules[0].protocols = FILTER_PROTOCOL_UDP;
 }
 
+static void testDraftEditing(void) {
+    FilterBuilderInput draft = {0};
+    char before[1024], after[1024], error[FILTER_BUILDER_ERROR_SIZE];
+    int i;
+    assert(filterDraftAddRule(&draft, -1) == 0);
+    strcpy(draft.rules[0].ports, "5055");
+    assert(filterDraftAddRule(&draft, -1) == 1 && !draft.rules[1].ports[0]);
+    strcpy(draft.rules[1].ports, "5056");
+    assert(filterDraftAddRule(&draft, 1) == 2 && !strcmp(draft.rules[2].ports, "5056"));
+    assert(buildFilterExpression(&draft, before, sizeof(before), error));
+    strcpy(draft.rules[1].ports, "6060");
+    assert(!strcmp(draft.rules[0].ports, "5055") && !strcmp(draft.rules[2].ports, "5056"));
+    assert(buildFilterExpression(&draft, after, sizeof(after), error));
+    assert(!strstr(before, "6060") && strstr(after, "6060"));
+    assert(filterDraftDeleteRule(&draft, 1) == 1);
+    assert(draft.ruleCount == 2 && !strcmp(draft.rules[1].ports, "5056"));
+    assert(filterDraftDeleteRule(&draft, 1) == 0 && filterDraftDeleteRule(&draft, 0) == -1);
+    assert(draft.ruleCount == 0);
+    assert(filterDraftAddRule(&draft, 0) == -1);
+    for (i = 0; i < FILTER_RULE_MAX; ++i) assert(filterDraftAddRule(&draft, -1) == i);
+    assert(filterDraftAddRule(&draft, -1) == -1 && draft.ruleCount == FILTER_RULE_MAX);
+}
+
+static void testTemplatesAndAddressLookup(void) {
+    FilterBuilderInput draft = {0};
+    FilterRule prior;
+    FilterAddress addresses[FILTER_ADDRESS_MAX];
+    char expression[1024], error[FILTER_BUILDER_ERROR_SIZE];
+    int count;
+    assert(filterDraftAddTemplate(&draft, FILTER_TEMPLATE_LOOPBACK) == 0);
+    assert(buildFilterExpression(&draft, expression, sizeof(expression), error));
+    assert(strstr(expression, "outbound and loopback") && strstr(expression, "5056"));
+    assert(!strstr(expression, "tcp"));
+    prior = draft.rules[0];
+    assert(filterDraftAddTemplate(&draft, FILTER_TEMPLATE_PORTS) == 1);
+    assert(!buildFilterExpression(&draft, expression, sizeof(expression), error) && !expression[0]);
+    strcpy(draft.rules[1].ports, "5060");
+    assert(buildFilterExpression(&draft, expression, sizeof(expression), error));
+    assert(strstr(expression, "tcp.SrcPort == 5060") && strstr(expression, "udp.DstPort == 5060"));
+    assert(strncmp(expression, "outbound", 8) != 0);
+    assert(filterDraftAddTemplate(&draft, FILTER_TEMPLATE_SERVER) == 2);
+    assert(!buildFilterExpression(&draft, expression, sizeof(expression), error) && !expression[0]);
+    strcpy(draft.rules[2].addresses, "192.0.2.10");
+    assert(buildFilterExpression(&draft, expression, sizeof(expression), error));
+    assert(strstr(expression, "ip.SrcAddr == 192.0.2.10") && strstr(expression, "ip.DstAddr == 192.0.2.10"));
+    assert(!memcmp(&prior, &draft.rules[0], sizeof(prior)));
+    assert(filterDraftAddTemplate(&draft, 0) == -1 && draft.ruleCount == 3);
+    draft.direction = FILTER_DIRECTION_INBOUND;
+    assert(filterDraftAddTemplate(&draft, FILTER_TEMPLATE_LOOPBACK) == -1 && draft.ruleCount == 3);
+    assert(draft.direction == FILTER_DIRECTION_INBOUND && draft.ruleOperator == FILTER_COMBINE_OR);
+    draft.ruleCount = FILTER_RULE_MAX;
+    assert(filterDraftAddTemplate(&draft, FILTER_TEMPLATE_PORTS) == -1 && draft.ruleCount == FILTER_RULE_MAX);
+    assert(filterResolveAddressList("localhost, 127.0.0.1 ::1", addresses, &count, error) && count == 2);
+    assert(!strcmp(addresses[0].host, "127.0.0.1") && !strcmp(addresses[1].host, "::1"));
+    assert(filterResolveAddressList("", addresses, &count, error) && count == 0);
+    assert(!filterResolveAddressList("localhost invalid.example", addresses, &count, error) && count == 0);
+}
+
 int main(void) {
+    testDraftEditing();
+    testTemplatesAndAddressLookup();
     FilterBuilderInput input;
     char result[1024], error[FILTER_BUILDER_ERROR_SIZE];
     int i, baselineLength;

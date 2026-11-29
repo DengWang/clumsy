@@ -113,7 +113,8 @@ static int parsePorts(const char *text, FilterPortRange *ranges, int *rangeCount
     return 1;
 }
 
-static int parseAddresses(const char *text, FilterAddress *addresses, int *addressCount, char error[]) {
+int filterResolveAddressList(const char *text, FilterAddress addresses[FILTER_ADDRESS_MAX],
+    int *addressCount, char error[]) {
     char token[256];
     int status, count = 0;
     *addressCount = 0;
@@ -233,8 +234,8 @@ int buildFilterExpression(const FilterBuilderInput *input, char *filter, int fil
         FilterPortRange ports[FILTER_PORT_MAX];
         int addressCount, portCount, addressGroups, protocol, protocolMask, protocolCount = 0;
         char addressGroup[512] = "", protocolGroup[512] = "", ruleExpression[1024] = "";
-        if (!parsePorts(rule->ports, ports, &portCount, error)) return 0;
-        if (!parseAddresses(rule->addresses, addresses, &addressCount, error)) return 0;
+        if (!parsePorts(rule->ports, ports, &portCount, error)) goto invalidRule;
+        if (!filterResolveAddressList(rule->addresses, addresses, &addressCount, error)) goto invalidRule;
         if (portCount == 0 && addressCount == 0) {
             builderError(error, "第 %d 条规则没有地址或端口，请补充条件或删除该规则", ruleIx + 1);
             return 0;
@@ -273,8 +274,65 @@ int buildFilterExpression(const FilterBuilderInput *input, char *filter, int fil
             input->direction == FILTER_DIRECTION_INBOUND ? "inbound" : "outbound", combined)) goto tooLong;
     return 1;
 
+invalidRule:
+    if (error) {
+        char reason[FILTER_BUILDER_ERROR_SIZE];
+        snprintf(reason, sizeof(reason), "%s", error);
+        builderError(error, "第 %d 条规则：%s", ruleIx + 1, reason);
+    }
+    return 0;
+
 tooLong:
     filter[0] = '\0';
     builderError(error, "生成的过滤表达式过长（含方向条件），请减少地址、端口或规则");
     return 0;
+}
+
+int filterDraftAddRule(FilterBuilderInput *draft, int duplicateIndex) {
+    FilterRule *newRule;
+    int index;
+    if (!draft || draft->ruleCount < 0 || draft->ruleCount >= FILTER_RULE_MAX
+        || duplicateIndex < -1 || duplicateIndex >= draft->ruleCount) return -1;
+    index = draft->ruleCount++;
+    newRule = &draft->rules[index];
+    if (duplicateIndex >= 0) {
+        *newRule = draft->rules[duplicateIndex];
+    } else {
+        memset(newRule, 0, sizeof(*newRule));
+        newRule->protocols = FILTER_PROTOCOL_UDP;
+        newRule->addressRole = FILTER_ROLE_BOTH;
+        newRule->portRole = FILTER_ROLE_BOTH;
+    }
+    return index;
+}
+
+int filterDraftAddTemplate(FilterBuilderInput *draft, int templateId) {
+    int index;
+    FilterRule *rule;
+    if (!draft || templateId < FILTER_TEMPLATE_LOOPBACK || templateId > FILTER_TEMPLATE_PORTS
+        || (templateId == FILTER_TEMPLATE_LOOPBACK && draft->direction == FILTER_DIRECTION_INBOUND))
+        return -1;
+    index = filterDraftAddRule(draft, -1);
+    if (index < 0) return -1;
+    rule = &draft->rules[index];
+    if (templateId == FILTER_TEMPLATE_LOOPBACK) {
+        strcpy(rule->addresses, "localhost");
+        strcpy(rule->ports, "5056");
+    } else if (templateId == FILTER_TEMPLATE_PORTS) {
+        rule->protocols = FILTER_PROTOCOL_UDP | FILTER_PROTOCOL_TCP;
+    }
+    return index;
+}
+
+int filterDraftDeleteRule(FilterBuilderInput *draft, int index) {
+    int count;
+    if (!draft || index < 0 || index >= draft->ruleCount
+        || draft->ruleCount > FILTER_RULE_MAX) return -1;
+    count = --draft->ruleCount;
+    if (index < count) {
+        memmove(&draft->rules[index], &draft->rules[index + 1],
+            (size_t)(count - index) * sizeof(draft->rules[0]));
+    }
+    memset(&draft->rules[count], 0, sizeof(draft->rules[0]));
+    return index < count ? index : count - 1;
 }

@@ -46,6 +46,11 @@ int uiInputsValid() {
     return invalidInputCount == 0;
 }
 
+int uiInputsValidExcept(Ihandle *ignored) {
+    const char *valid = ignored ? IupGetAttribute(ignored, INPUT_VALID) : NULL;
+    return invalidInputCount == (valid && strcmp(valid, "YES") != 0 ? 1 : 0);
+}
+
 static int parseIntegerInput(const char *text, int *value) {
     char *end;
     long parsed;

@@ -107,6 +107,7 @@ pub fn build(b: *std.build.Builder) void {
     exe.addCSourceFile("src/control.c", &.{""});
     exe.addCSourceFile("src/domain.c", &.{""});
     exe.addCSourceFile("src/filter_builder.c", &.{""});
+    exe.addCSourceFile("src/filter_presets.c", &.{""});
     exe.addCSourceFile("src/divert.c", &.{""});
     exe.addCSourceFile("src/drop.c", &.{""});
     exe.addCSourceFile("src/duplicate.c", &.{""});
